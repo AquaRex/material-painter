@@ -20,12 +20,12 @@ use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
-const LATEST_URL: &str = "https://api.github.com/repos/alla2001/material-painter/releases/latest";
-pub const RELEASES_PAGE: &str = "https://github.com/alla2001/material-painter/releases";
+const LATEST_URL: &str = "https://api.github.com/repos/AquaRex/material-painter/releases/latest";
+pub const RELEASES_PAGE: &str = "https://github.com/AquaRex/material-painter/releases";
 
 /// The public half of the key the release workflow signs packages with (made by
 /// `update-sign keygen`; the private half is the UPDATE_SIGNING_KEY secret).
-const SIGNING_KEY: [u8; 32] = hex32("0e4df04e2267f122e0890f1389db8ea5ca7961e49489b09444f39ad387216b48");
+const SIGNING_KEY: [u8; 32] = hex32("99957b3d27c7a3f761f451881501b2ad4d80d95fa8d124e64123d5127643f727");
 
 const fn hex32(s: &str) -> [u8; 32] {
     const fn nibble(c: u8) -> u8 {
@@ -667,7 +667,7 @@ mod tests {
     fn reads_a_release_and_picks_the_package() {
         let json = serde_json::json!({
             "tag_name": "v9.0.1",
-            "html_url": "https://github.com/alla2001/material-painter/releases/tag/v9.0.1",
+            "html_url": "https://github.com/AquaRex/material-painter/releases/tag/v9.0.1",
             "body": "## What's Changed\n* Things\n",
             "assets": [
                 {"name": "MaterialPainter-9.0.1-setup.exe", "browser_download_url": "https://x/setup.exe", "size": 10, "digest": "sha256:ABCD"},
@@ -715,7 +715,7 @@ mod tests {
         assert!(!signature_ok(key, "MaterialPainter-9.0.0-setup.exe", &digest, &sig), "another package");
         assert!(!signature_ok(&SIGNING_KEY, name, &digest, &sig), "another key");
         assert!(!signature_ok(key, name, &digest, "zz"));
-        assert_eq!(SIGNING_KEY[..2], [0x0e, 0x4d]);
+        assert_eq!(SIGNING_KEY[..2], [0x99, 0x95]);
     }
 
     #[test]

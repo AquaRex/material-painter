@@ -7,7 +7,7 @@
 <p align="center">
   <a href="https://ko-fi.com/allaeddinerakik"><img src="https://ko-fi.com/img/githubbutton_sm.svg" alt="Support Material Painter on Ko-fi" height="44"></a>
   &nbsp;
-  <a href="https://github.com/alla2001/material-painter/releases/latest"><img src="https://img.shields.io/github/v/release/alla2001/material-painter?label=Download&style=for-the-badge&color=3d8eff" alt="Download" height="36"></a>
+  <a href="https://github.com/AquaRex/material-painter/releases/latest"><img src="https://img.shields.io/github/v/release/AquaRex/material-painter?label=Download&style=for-the-badge&color=3d8eff" alt="Download" height="36"></a>
   &nbsp;
   <a href="https://discord.gg/TqKD5xKp7Y"><img src="https://img.shields.io/badge/Discord-Join-5865F2?style=for-the-badge&logo=discord&logoColor=white" alt="Join their Discord" height="36"></a>
 </p>
@@ -109,7 +109,7 @@ maps, build materials in a node graph and write your own node shaders.
 
 ## Download
 
-Ready-to-run builds are on the [releases page](https://github.com/alla2001/material-painter/releases/latest),
+Ready-to-run builds are on the [releases page](https://github.com/AquaRex/material-painter/releases/latest),
 all free; donations on [Ko-fi](https://ko-fi.com/allaeddinerakik) fund development.
 
 - **Windows**: the installer, or the zip to unpack and run.
@@ -134,7 +134,7 @@ comfortable for 4K texture sets.
 Install [Rust](https://rustup.rs) (stable), then:
 
 ```sh
-git clone https://github.com/alla2001/material-painter
+git clone https://github.com/AquaRex/material-painter
 cd material-painter
 cargo run --release
 ```
@@ -149,7 +149,7 @@ cargo test --bin material_painter -- --ignored --test-threads 1
 ## Community
 
 Questions, renders and shared materials: join the [Discord](https://discord.gg/TqKD5xKp7Y).
-Bugs and feature requests are welcome there or as [GitHub issues](https://github.com/alla2001/material-painter/issues).
+Bugs and feature requests are welcome there or as [GitHub issues](https://github.com/AquaRex/material-painter/issues).
 
 Want to help build it? See [CONTRIBUTING.md](CONTRIBUTING.md) (AI-assisted contributions are welcome; [AGENTS.md](AGENTS.md) is the guide for coding agents).
 

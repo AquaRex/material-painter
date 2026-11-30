@@ -4,7 +4,7 @@ Thanks for helping! Bug reports, testing on your hardware, new nodes, smart
 materials and code are all welcome.
 
 - **Questions and chat:** [Discord](https://discord.gg/TqKD5xKp7Y)
-- **Bugs and feature requests:** [GitHub issues](https://github.com/alla2001/material-painter/issues/new/choose)
+- **Bugs and feature requests:** [GitHub issues](https://github.com/AquaRex/material-painter/issues/new/choose)
 - **Where it's going:** the `#roadmap` channel on Discord
 
 ## Building
@@ -12,7 +12,7 @@ materials and code are all welcome.
 Install [Rust](https://rustup.rs) (stable), then:
 
 ```sh
-git clone https://github.com/alla2001/material-painter
+git clone https://github.com/AquaRex/material-painter
 cd material-painter
 cargo run --release
 ```

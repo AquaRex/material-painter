@@ -584,7 +584,7 @@ pub struct PainterApp {
 
 const RESOLUTIONS: [u32; 4] = [512, 1024, 2048, 4096];
 /// Where the source and releases live.
-pub(crate) const REPO_URL: &str = "https://github.com/alla2001/material-painter";
+pub(crate) const REPO_URL: &str = "https://github.com/AquaRex/material-painter";
 /// `selected` when no layer is selected.
 const NO_LAYER: usize = usize::MAX;
 

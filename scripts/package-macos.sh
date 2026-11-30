@@ -47,7 +47,7 @@ cat > "$app/Contents/Info.plist" <<EOF
 <dict>
     <key>CFBundleName</key><string>$name</string>
     <key>CFBundleDisplayName</key><string>$name</string>
-    <key>CFBundleIdentifier</key><string>com.alla2001.materialpainter</string>
+    <key>CFBundleIdentifier</key><string>com.aquarex.materialpainter</string>
     <key>CFBundleExecutable</key><string>MaterialPainter</string>
     <key>CFBundleIconFile</key><string>AppIcon</string>
     <key>CFBundlePackageType</key><string>APPL</string>

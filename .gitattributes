@@ -6,3 +6,4 @@
 *.exr binary
 *.ttf binary
 *.ico binary
+*.bat text eol=crlf
