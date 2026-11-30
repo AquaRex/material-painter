@@ -10,7 +10,7 @@
 //! Axes: x right, y toward the user, z down; rotations about those axes (right-handed).
 
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock, mpsc};
 
 /// Full deflection reported by the devices (some reach a little past it).
 const FULL_SCALE: f32 = 350.0;
@@ -94,9 +94,48 @@ impl std::fmt::Display for ConnectError {
     }
 }
 
+/// A request to the scan thread: where to send the result, and what to call on reports.
+struct ScanRequest {
+    reply: mpsc::Sender<Result<SpaceMouse, ConnectError>>,
+    wake: Arc<dyn Fn() + Send + Sync>,
+}
+
+/// Looks for a 3D mouse without blocking the caller; the result arrives on the returned
+/// channel, after which `wake` runs. `wake` also runs whenever the device reports something.
+///
+/// Every look happens on one thread that lives as long as the app. On macOS, listing HID
+/// devices on the UI thread runs its run loop, which re-enters winit mid-frame and aborts;
+/// and hidapi ties its device manager to the run loop of the first thread that uses it, so a
+/// short-lived thread would leave a dead run loop behind for the next look to crash on.
+pub fn connect_in_background(wake: impl Fn() + Send + Sync + 'static) -> mpsc::Receiver<Result<SpaceMouse, ConnectError>> {
+    static SCANNER: OnceLock<Option<Mutex<mpsc::Sender<ScanRequest>>>> = OnceLock::new();
+    let scanner = SCANNER.get_or_init(|| {
+        let (tx, rx) = mpsc::channel::<ScanRequest>();
+        std::thread::Builder::new()
+            .name("3d mouse scan".into())
+            .spawn(move || {
+                for req in rx {
+                    let wake = req.wake.clone();
+                    let _ = req.reply.send(SpaceMouse::connect(move || wake()));
+                    (req.wake)();
+                }
+            })
+            .ok()
+            .map(|_| Mutex::new(tx))
+    });
+    let (reply, result) = mpsc::channel();
+    if let Some(scanner) = scanner {
+        let req = ScanRequest { reply, wake: Arc::new(wake) };
+        let _ = scanner.lock().unwrap_or_else(|e| e.into_inner()).send(req);
+    }
+    // Without a scan thread the reply sender is gone, and the caller sees a disconnected channel.
+    result
+}
+
 impl SpaceMouse {
     /// Opens the first 3D mouse plugged in and starts reading it. `wake` runs whenever the
-    /// device reports something (or goes away), so the app can repaint.
+    /// device reports something (or goes away), so the app can repaint. Blocks; the app uses
+    /// `connect_in_background`.
     pub fn connect(wake: impl Fn() + Send + 'static) -> Result<Self, ConnectError> {
         let api = hidapi::HidApi::new().map_err(|_| ConnectError::NotFound)?;
         let candidates: Vec<&hidapi::DeviceInfo> = api.device_list().filter(|d| is_3d_mouse(d)).collect();

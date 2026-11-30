@@ -82,7 +82,7 @@ fn stencil_pixels(file: &image::RgbaImage, source: ImageSource) -> image::RgbaIm
 }
 
 impl PainterApp {
-    fn load_stencil(&mut self, path: &std::path::Path, ctx: &egui::Context) {
+    pub(super) fn load_stencil(&mut self, path: &std::path::Path, ctx: &egui::Context) {
         let name = path.file_name().map_or("image".into(), |n| n.to_string_lossy().into_owned());
         let file = match image::open(path) {
             Ok(img) => {

@@ -22,7 +22,12 @@ struct LayerU {
     img: vec4<f32>,         // image tiling, rotation (degrees), offset x, offset y
     emis: vec4<f32>,        // fill emission (sRGB rgb), emission channel enable
     ns: vec4<f32>,          // normal image strength, normal channel enable, fill specular, specular channel enable
+    dc0: vec4<f32>,         // decal center, projection depth
+    dc1: vec4<f32>,         // decal right axis / width
+    dc2: vec4<f32>,         // decal down axis / height, mask (0 the image's colors, 1 a mask, 2 an inverted mask)
 };
+
+const DECAL: i32 = 7;
 
 @group(0) @binding(0) var<uniform> u: LayerU;
 @group(0) @binding(1) var prev_color: texture_2d<f32>;
@@ -71,6 +76,14 @@ fn fill_image(t: texture_2d<f32>, uv: vec2<f32>, p: vec3<f32>, n: vec3<f32>, tex
     let size = f32(textureDimensions(t).x);
     let tiling = max(u.img.x, 1e-3);
     let mode = i32(u.var1.z + 0.5);
+    if (mode == DECAL) {
+        // Clamped half a texel in, so the repeating sampler doesn't bleed
+        // the opposite edge in; outside, `decal_coverage` is zero anyway.
+        let half = 0.5 / vec2<f32>(textureDimensions(t));
+        let q = clamp(decal_uv(p), half, 1.0 - half);
+        let lod = log2(max(texel_world * length(u.dc1.xyz) * size, 1.0));
+        return textureSampleLevel(t, rsamp, q, lod);
+    }
     if (mode == 0) {
         let q = rot2(uv - 0.5, u.img.y) * tiling + 0.5 + u.img.zw;
         let lod = log2(max(tiling * size / f32(textureDimensions(prev_color).x), 1.0));
@@ -106,6 +119,22 @@ fn fill_image(t: texture_2d<f32>, uv: vec2<f32>, p: vec3<f32>, n: vec3<f32>, tex
         + textureSampleLevel(t, rsamp, rot2(vec2<f32>(q.x, -q.y), u.img.y) + u.img.zw, lod) * w.z;
 }
 
+// Where `p` falls on the decal's image (0..1 inside it).
+fn decal_uv(p: vec3<f32>) -> vec2<f32> {
+    let d = p - u.dc0.xyz;
+    return vec2<f32>(dot(d, u.dc1.xyz), dot(d, u.dc2.xyz)) + 0.5;
+}
+
+// How much of the decal lands at `p`: inside its rectangle, within its
+// depth, on surfaces facing it (faded towards grazing angles).
+fn decal_coverage(p: vec3<f32>, n: vec3<f32>) -> f32 {
+    let q = decal_uv(p);
+    let facing = normalize(cross(u.dc2.xyz, u.dc1.xyz));
+    let depth = abs(dot(p - u.dc0.xyz, facing));
+    let inside = all(q >= vec2<f32>(0.0)) && all(q <= vec2<f32>(1.0)) && depth <= u.dc0.w;
+    return select(0.0, smoothstep(0.05, 0.3, dot(n, facing)), inside);
+}
+
 // A normal-map image's slope: the height gradient in its own (u, v)
 // coordinates (v down the image), from an OpenGL-convention normal.
 fn normal_slope(t: vec4<f32>) -> vec2<f32> {
@@ -130,7 +159,7 @@ fn fill_normal(c: vec2<i32>, uv: vec2<f32>, p: vec3<f32>, n: vec3<f32>, texel_wo
     let k = u.ns.x;
     // Sampling at coordinates rotated by `deg` rotates the slope back the other way.
     let deg = u.img.y;
-    if (mode == 0 || mode >= 5) {
+    if (mode == 0 || mode == 5 || mode == 6) {
         return slope_normal(rot2(normal_slope(fill_image(l_normal, uv, p, n, texel_world)), -deg) * k);
     }
     // World-space slope of each axis's image (its u, v as fill_image lays them).
@@ -145,6 +174,10 @@ fn fill_normal(c: vec2<i32>, uv: vec2<f32>, p: vec3<f32>, n: vec3<f32>, texel_wo
         let gz = rot2(normal_slope(textureSampleLevel(l_normal, rsamp, rot2(vec2<f32>(q.x, -q.y), deg) + u.img.zw, lod)), -deg);
         // u, v of each axis: X (z, -y), Y (x, z), Z (x, -y).
         grad = vec3<f32>(0.0, -gx.y, gx.x) * w.x + vec3<f32>(gy.x, 0.0, gy.y) * w.y + vec3<f32>(gz.x, -gz.y, 0.0) * w.z;
+    } else if (mode == DECAL) {
+        // The image's u runs along the right axis, v along the down axis.
+        let g = normal_slope(fill_image(l_normal, uv, p, n, texel_world));
+        grad = normalize(u.dc1.xyz) * g.x + normalize(u.dc2.xyz) * g.y;
     } else {
         let g = rot2(normal_slope(fill_image(l_normal, uv, p, n, texel_world)), -deg);
         // Planar: X (-z, -y), Y (x, z), Z (x, -y).
@@ -332,7 +365,9 @@ fn fs_layer(in: FsOut) -> AccumOut {
         let bits = u32(u.var1.w);
         if (bits != 0u) {
             let texel_world = texel_size(c, p);
-            if ((bits & 1u) != 0u) {
+            // A decal's mask image only cuts it out (below); the fill color shows.
+            let decal_mask = i32(u.var1.z + 0.5) == DECAL && u.dc2.w > 0.5;
+            if ((bits & 1u) != 0u && !decal_mask) {
                 let img = fill_image(l_color, uv, p, n, texel_world);
                 sc = select(img.rgb, img.rrr, (bits & 16u) != 0u);
             }
@@ -371,7 +406,17 @@ fn fs_layer(in: FsOut) -> AccumOut {
         sh = fill_variation(vec3<f32>(sh), 3, p, u.var0.w, vs, u.var1.x, 0.0, part).x;
     }
 
-    let mask = u.p0.x * layer_mask(c, p, n, uv);
+    var mask = u.p0.x * layer_mask(c, p, n, uv);
+    if (u.p0.z > 0.5 && i32(u.var1.z + 0.5) == DECAL) {
+        // A decal covers its rectangle, cut out by the color image's alpha,
+        // or by the image itself when it's a mask.
+        var cut = 1.0;
+        if ((u32(u.var1.w) & 1u) != 0u) {
+            let img = fill_image(l_color, uv, p, n, texel_size(c, p));
+            cut = select(img.a, select(img.r, 1.0 - img.r, u.dc2.w > 1.5), u.dc2.w > 0.5);
+        }
+        mask *= decal_coverage(p, n) * cut;
+    }
 
     let mode = i32(u.p0.y);
     var out: AccumOut;

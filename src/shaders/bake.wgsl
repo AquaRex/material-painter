@@ -26,7 +26,7 @@ struct BakeU {
     d: vec4<f32>,   // edge threshold, edge max distance, curvature scale, low-poly-only flag
     e: vec4<f32>,   // tile x, tile y, JFA / filter step, seed
     f: vec4<f32>,   // convex edge BVH root, concave edge BVH root (-1 = none), has cage, low-poly-only edge seed curvature
-    g: vec4<f32>,   // height range (largest distance above / below the low poly a ray can find), baked-map bits, random cell size (world), projection flags (1 built cage: rear scales with it, 2 ignore backfaces, 4 fill misses from the nearest surface)
+    g: vec4<f32>,   // height range (largest distance above / below the low poly a ray can find), baked-map bits, random cell size (world), flags (1 built cage: rear scales with it, 2 ignore backfaces, 4 fill misses from the nearest surface, 8 objects baked on their own)
     // Custom map slot k (see `bake::CustomMap`), three vec4 each:
     //   [3k]     kind (0 none), distance, cos(spread), rays
     //   [3k + 1] unit direction the fluid or wind comes from, strength
@@ -98,6 +98,19 @@ const FOLD_COS: f32 = 0.7071;
 // parts). NONE = off.
 var<private> skip_part: u32 = 0xffffffffu;
 
+// Occlusion rays only see parts of this isolation group (the w of `parts`:
+// 0 the shared scene, k an object baked on its own). NONE = off.
+var<private> iso_group: u32 = 0xffffffffu;
+
+// The isolation group of the texel's surface part (`part` < 0: none), when
+// the scene has objects baked on their own (flag 8).
+fn iso_of(part: f32) -> u32 {
+    if (part < 0.0 || (u32(u.g.w + 0.5) & 8u) == 0u) {
+        return NONE;
+    }
+    return u32(parts[u32(part)].w + 0.5);
+}
+
 // Projection rays skip faces they reach from behind (their face normal
 // points along the ray): the inside of another part, the far side of a
 // thin one.
@@ -167,6 +180,9 @@ fn intersect(o: vec3<f32>, d: vec3<f32>, tmax: f32, any_hit: bool) -> Hit {
                     }
                 }
                 if (skip_part != NONE && bitcast<u32>(tri_pos[ti * 3u].w) == skip_part) {
+                    continue;
+                }
+                if (iso_group != NONE && u32(parts[bitcast<u32>(tri_pos[ti * 3u].w)].w + 0.5) != iso_group) {
                     continue;
                 }
                 let v0 = tri_pos[ti * 3u].xyz;
@@ -808,6 +824,7 @@ fn cs_occlusion(@builtin(global_invocation_id) gid: vec3<u32>) {
     let p = sp.xyz;
     let n = normalize(textureLoad(surf_nrm, c, 0).xyz);
     let g = textureLoad(surf_geo, c, 0).xyz;
+    iso_group = iso_of(textureLoad(surf_geo, c, 0).w);
     let gs = normalize(g + n);
     let lp = textureLoad(low_pos, c, 0).xyz;
     let texel = texel_size(c, lp);
@@ -1544,6 +1561,7 @@ fn cs_custom(@builtin(global_invocation_id) gid: vec3<u32>) {
     let p = sp.xyz;
     let n = normalize(textureLoad(surf_nrm, c, 0).xyz);
     let geo = textureLoad(surf_geo, c, 0);
+    iso_group = iso_of(geo.w);
     let texel = texel_size(c, textureLoad(low_pos, c, 0).xyz);
     let bias = clamp(texel * 0.25, 1e-5, 4e-3);
     // Neighboring facets within reach (see `fold_on`).

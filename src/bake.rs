@@ -266,6 +266,11 @@ pub struct BakeSettings {
     /// same name (suffixes like _low/_high ignored), so parts close together
     /// don't capture each other's detail.
     pub match_by_name: bool,
+    /// Objects baked on their own (base names, see `base_name`): their
+    /// ambient occlusion, thickness, sky and contact rays see only themselves,
+    /// and the other objects' rays pass through them. Wheels and moving parts
+    /// then get no contact shadows from the body, nor cast any on it.
+    pub isolated: Vec<String>,
     /// A cage mesh (the low poly with pushed-out vertices, same topology):
     /// rays start on the cage and travel toward the low poly.
     pub cage: Option<PathBuf>,
@@ -323,6 +328,7 @@ impl Default for BakeSettings {
             edge_auto: true,
             hard_edge_angle: 35.0,
             match_by_name: true,
+            isolated: Vec::new(),
             cage: None,
             average_normals: true,
             ignore_backfaces: true,
@@ -464,7 +470,7 @@ impl BakeSettings {
     /// prepared scene and only redo the GPU passes.
     pub fn prepare_key(&self) -> String {
         format!(
-            "{:?}|{:?}|{}|{:?}|{}|{:?}|{}|{}|{}|{}|{}",
+            "{:?}|{:?}|{}|{:?}|{}|{:?}|{}|{}|{}|{}|{}|{:?}",
             self.high_poly,
             self.cage,
             self.average_normals,
@@ -477,6 +483,7 @@ impl BakeSettings {
             self.edge_max_distance,
             self.curvature_scale,
             self.hard_edge_angle,
+            self.isolated,
         )
     }
 
@@ -1143,8 +1150,29 @@ pub fn prepare(low: &Mesh, settings: &BakeSettings, set: usize) -> Result<Prepar
             part_hi[p] = part_hi[p].max(positions[v as usize].y);
         }
     }
+    // Isolation: the parts of an object baked on its own get its group (1 +
+    // its place in the list), so occlusion rays keep to their own group.
+    let mut part_iso = vec![0u32; part_count as usize];
+    if !settings.isolated.is_empty() {
+        let (tri_object, names) = match &src_objects {
+            Some((t, n)) => (&t[..], &n[..]),
+            None => (&low.tri_object[..], &low.objects[..]),
+        };
+        let groups: Vec<u32> = names
+            .iter()
+            .map(|n| settings.isolated.iter().position(|i| *i == base_name(n)).map_or(0, |k| k as u32 + 1))
+            .collect();
+        if tri_object.len() == indices.len() / 3 {
+            for (t, &o) in tri_object.iter().enumerate() {
+                let g = groups.get(o as usize).copied().unwrap_or(0);
+                if g > 0 {
+                    part_iso[tri_part[t] as usize] = g;
+                }
+            }
+        }
+    }
     let parts: Vec<[f32; 4]> = (0..part_count as usize)
-        .map(|p| [hash01(p as u32 + 1), part_lo[p], (part_hi[p] - part_lo[p]).max(1e-5), 0.0])
+        .map(|p| [hash01(p as u32 + 1), part_lo[p], (part_hi[p] - part_lo[p]).max(1e-5), part_iso[p] as f32])
         .collect();
     let use_materials = settings.id_source == IdSource::Materials && material_count > 1;
     // Vertex colors: one ID per distinct color, shown as that color.
@@ -1476,6 +1504,8 @@ pub struct BakeRun {
     nodes: Option<wgpu::Buffer>,
     tri_pos: Option<wgpu::Buffer>,
     tri_nrm: Option<wgpu::Buffer>,
+    /// Per part: random, height range, isolation group (occlusion rays keep to theirs).
+    parts: Option<wgpu::Buffer>,
     seg_nodes: wgpu::Buffer,
     segs: wgpu::Buffer,
     /// Ray-traced tiles: x, y and the pass (0 occlusion, 1 custom maps).
@@ -1612,6 +1642,7 @@ impl GpuBaker {
                 (4, Storage(false)),
                 (5, Storage(false)),
                 (6, Storage(false)),
+                (7, Storage(false)),
                 (13, Tex),
                 (14, Tex),
                 (15, StorageTex(F::Rgba8Unorm)),
@@ -1684,6 +1715,7 @@ impl GpuBaker {
                 (4, Storage(false)),
                 (5, Storage(false)),
                 (6, Storage(false)),
+                (7, Storage(false)),
                 (13, Tex),
                 (14, Tex),
                 (28, Tex),
@@ -1906,7 +1938,11 @@ impl GpuBaker {
                 height_range(s.front, s.rear * if s.builds_cage() { scene.cage_reach / s.front.max(1e-6) } else { 1.0 }, cage.is_some().then_some(scene.cage_reach)),
                 s.baked_maps() as f32,
                 2.0 * scene.uv_scale / res as f32,
-                (u32::from(s.builds_cage()) | u32::from(s.ignore_backfaces) << 1 | u32::from(s.fill_misses) << 2) as f32,
+                // 8: some objects are baked on their own (the w of `parts`).
+                (u32::from(s.builds_cage())
+                    | u32::from(s.ignore_backfaces) << 1
+                    | u32::from(s.fill_misses) << 2
+                    | u32::from(scene.parts.iter().any(|p| p[3] > 0.0)) << 3) as f32,
             ],
             cust: [[0.0; 4]; CUSTOM_PER_TEXTURE * 3],
         };
@@ -1982,7 +2018,6 @@ impl GpuBaker {
         drop(group);
         drop(cage);
         drop(tmp);
-        drop(parts);
         drop(ids);
         let [low_pos, nrm, tan] = low;
         drop((nrm, tan));
@@ -2055,6 +2090,7 @@ impl GpuBaker {
             nodes: Some(nodes),
             tri_pos: Some(tri_pos),
             tri_nrm: Some(tri_nrm),
+            parts: Some(parts),
             seg_nodes,
             segs,
             tiles,
@@ -2094,6 +2130,7 @@ impl GpuBaker {
                         (4, run.nodes.as_ref().unwrap().as_entire_binding()),
                         (5, run.tri_pos.as_ref().unwrap().as_entire_binding()),
                         (6, run.tri_nrm.as_ref().unwrap().as_entire_binding()),
+                        (7, run.parts.as_ref().unwrap().as_entire_binding()),
                         (13, v(&run.surf_pos)),
                         (14, v(&run.surf_nrm)),
                         (15, v(&run.occ)),
@@ -2116,6 +2153,7 @@ impl GpuBaker {
                         (4, run.nodes.as_ref().unwrap().as_entire_binding()),
                         (5, run.tri_pos.as_ref().unwrap().as_entire_binding()),
                         (6, run.tri_nrm.as_ref().unwrap().as_entire_binding()),
+                        (7, run.parts.as_ref().unwrap().as_entire_binding()),
                         (13, v(&run.surf_pos)),
                         (14, v(&run.surf_nrm)),
                         (28, v(&run.surf_geo)),
@@ -2147,6 +2185,7 @@ impl GpuBaker {
         drop(run.nodes.take());
         drop(run.tri_pos.take());
         drop(run.tri_nrm.take());
+        drop(run.parts.take());
         let _ = device.poll(wgpu::PollType::wait_indefinitely());
 
         // Curvature, edge distance and packing.
@@ -2711,6 +2750,36 @@ pub(crate) mod tests {
         let settings = BakeSettings { high_poly: Some(high.into()), front: reach, rear: reach, ..Default::default() };
         let baked = bake(&device, &queue, &mesh, &settings, res);
         write_pngs(&baked, "pair");
+    }
+
+    /// Objects baked on their own get no occlusion from the others: the
+    /// material ball's pieces (ball, ring, stand) as objects, baked together
+    /// and then each on its own, which leaves the AO lighter where they meet.
+    #[test]
+    #[ignore]
+    fn bake_isolated_objects_skip_contact_shadows() {
+        let (device, queue) = gpu();
+        let mut mesh = Primitive::MaterialBall.build();
+        let positions: Vec<Vec3> = mesh.vertices.iter().map(|v| Vec3::from_array(v.pos)).collect();
+        let (tri_part, parts) = components(&positions, &mesh.indices);
+        assert!(parts > 1, "the material ball is made of separate pieces");
+        mesh.tri_object = tri_part;
+        mesh.objects = (0..parts).map(|p| format!("Piece{p}")).collect();
+        let mut s = BakeSettings::default();
+        s.apply_quality(Quality::Draft);
+        s.maps = 1 << 0;
+        let mean_ao = |baked: &Baked| {
+            let inside: Vec<usize> = (0..baked.inside.len()).filter(|&i| baked.inside[i]).collect();
+            inside.iter().map(|&i| baked.value(0, i)).sum::<f32>() / inside.len() as f32
+        };
+        let together = bake(&device, &queue, &mesh, &s, 256);
+        write_pngs(&together, "objects_together");
+        s.isolated = mesh.objects.iter().map(|n| base_name(n)).collect();
+        let alone = bake(&device, &queue, &mesh, &s, 256);
+        write_pngs(&alone, "objects_alone");
+        let (a, b) = (mean_ao(&together), mean_ao(&alone));
+        println!("  mean AO: together {a:.4}, each on its own {b:.4}");
+        assert!(b > a + 0.01, "isolated pieces should lose the others' shadows ({a} vs {b})");
     }
 
     /// Maps left out of the bake come out neutral and are reported missing.

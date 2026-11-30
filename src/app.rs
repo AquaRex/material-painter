@@ -37,6 +37,14 @@ mod library_ui;
 mod path_tool;
 mod clone_tool;
 mod stencil;
+mod images;
+mod brush_preview;
+mod layer_clipboard;
+mod bake_objects;
+mod selection;
+mod decal;
+#[cfg(test)]
+pub(crate) use decal::GizmoMode;
 mod bake_live;
 mod spp_open;
 mod spp_replay;
@@ -159,15 +167,21 @@ pub(crate) enum Workspace {
     Designer,
     /// Writing custom node shaders with a live preview.
     ShaderMaker,
+    /// Baking mesh maps: the 3D view, the objects and the bake settings; no painting.
+    Bake,
 }
 
 impl Workspace {
+    /// The workspaces with a docked layout (`dock::Docks`).
     const ALL: [Workspace; 3] = [Workspace::Paint, Workspace::Designer, Workspace::ShaderMaker];
+    /// The workspace tabs, in order.
+    const TABS: [Workspace; 4] = [Workspace::Paint, Workspace::Bake, Workspace::Designer, Workspace::ShaderMaker];
     fn name(self) -> &'static str {
         match self {
             Workspace::Paint => "Material Paint",
             Workspace::Designer => "Material Designer",
             Workspace::ShaderMaker => "Shader Maker",
+            Workspace::Bake => "Bake",
         }
     }
     fn icon(self) -> &'static str {
@@ -175,6 +189,7 @@ impl Workspace {
             Workspace::Paint => icons::PAINT_BRUSH,
             Workspace::Designer => icons::SPARKLE,
             Workspace::ShaderMaker => icons::MAGIC_WAND,
+            Workspace::Bake => icons::FIRE,
         }
     }
 }
@@ -189,6 +204,8 @@ enum ShelfCat {
     Graphs,
     /// Materials downloaded from the asset library.
     Downloaded,
+    /// Images the user dropped on the window.
+    Images,
 }
 
 struct Brush {
@@ -361,6 +378,7 @@ struct Shelf {
     generators: Vec<egui::TextureHandle>,
     brushes: Vec<egui::TextureHandle>,
     textures: Vec<egui::TextureHandle>,
+    images: images::ImageShelf,
 }
 
 enum Action {
@@ -428,6 +446,17 @@ enum Action {
     SetBrushTip(Option<usize>),
     /// Puts a shelf texture on a channel of the selected fill layer.
     TextureToChannel { texture: usize, ch: usize },
+    /// Adds an image as a decal at a 3D view pixel (`None`: the view's middle).
+    PlaceDecal { path: std::path::PathBuf, at: Option<Vec2>, mask: bool },
+    /// A decal's image as its colors (`None`) or as a mask read from that part, inverted or not.
+    DecalMask { idx: usize, mask: Option<crate::engine::ImageSource>, invert: bool },
+    /// Masks the selected layer with an image.
+    ImageMask(std::path::PathBuf),
+    /// Puts an image file on a channel of the selected fill layer.
+    ImageToChannel { path: std::path::PathBuf, ch: usize },
+    CopyLayer,
+    CutLayer,
+    PasteLayers,
 }
 
 pub struct PainterApp {
@@ -470,7 +499,6 @@ pub struct PainterApp {
     /// a cached upload did not fit.
     bake_res_override: Option<u32>,
     baker: GpuBaker,
-    show_bake: bool,
     shelf: Shelf,
     /// Renders the shelf thumbnails on a baked material ball; gone once done.
     shelf_previews: Option<shelf_previews::ShelfPreviews>,
@@ -498,6 +526,7 @@ pub struct PainterApp {
     path: path_tool::PathTool,
     clone: clone_tool::CloneState,
     stencil: stencil::StencilState,
+    decal_gizmo: decal::DecalGizmo,
     bake_preview: bake_live::LivePreview,
     custom_ui: bake_live::CustomUi,
     spp: spp_open::SppOpen,
@@ -543,6 +572,14 @@ pub struct PainterApp {
     /// Pen pressure, 0..1 (1 for mice).
     pressure: f32,
     line_anchor: Option<LineAnchor>,
+    /// Copied layers (Ctrl+C), pasted into any texture set.
+    clipboard: layer_clipboard::LayerClipboard,
+    brush_preview: brush_preview::BrushPreview,
+    /// Yaw and pitch of a Shift orbit before snapping to 45° steps.
+    orbit_snap: Option<(f32, f32)>,
+    bake_objects: bake_objects::BakeObjects,
+    /// The other selected layers, with `selected` the main one (see `selection`).
+    multi: Option<selection::MultiSelect>,
 }
 
 const RESOLUTIONS: [u32; 4] = [512, 1024, 2048, 4096];
@@ -995,9 +1032,46 @@ fn slider(ui: &mut egui::Ui, label: &str, v: &mut f32, range: std::ops::RangeInc
     labeled(ui, label, |ui| ui.add(egui::Slider::new(v, range).max_decimals(2)).changed())
 }
 
+/// An sRGB color from "#RRGGBB", "RRGGBB" or the short "#RGB".
+fn parse_hex(text: &str) -> Option<[u8; 3]> {
+    let h = text.trim().trim_start_matches('#');
+    let digit = |i: usize, n: usize| u8::from_str_radix(h.get(i..i + n)?, 16).ok();
+    match h.len() {
+        6 => Some([digit(0, 2)?, digit(2, 2)?, digit(4, 2)?]),
+        3 => Some([digit(0, 1)? * 17, digit(1, 1)? * 17, digit(2, 1)? * 17]),
+        _ => None,
+    }
+}
+
+/// A color swatch (click for the picker), its hex code to copy or to type
+/// or paste over, and a button that copies the code.
 fn color_edit(ui: &mut egui::Ui, c: &mut [f32; 3]) -> bool {
     let mut rgb = c.map(|v| (v.clamp(0.0, 1.0) * 255.0).round() as u8);
-    let changed = ui.color_edit_button_srgb(&mut rgb).changed();
+    let mut changed = ui.color_edit_button_srgb(&mut rgb).changed();
+    let hex = format!("#{:02X}{:02X}{:02X}", rgb[0], rgb[1], rgb[2]);
+    // While typing, the field keeps what's typed; otherwise it shows the color.
+    let id = ui.next_auto_id().with("hex");
+    let typing = ui.memory(|m| m.has_focus(id));
+    let mut text = if typing { ui.data(|d| d.get_temp::<String>(id)).unwrap_or_else(|| hex.clone()) } else { hex.clone() };
+    let resp = ui
+        .add(egui::TextEdit::singleline(&mut text).id(id).desired_width(78.0).font(egui::TextStyle::Monospace))
+        .on_hover_text("Hex color: copy it, or type or paste one (#RRGGBB)");
+    if resp.has_focus() {
+        ui.data_mut(|d| d.insert_temp(id, text.clone()));
+    }
+    if resp.lost_focus() {
+        ui.data_mut(|d| d.remove::<String>(id));
+    }
+    if resp.changed()
+        && let Some(typed) = parse_hex(&text)
+        && typed != rgb
+    {
+        rgb = typed;
+        changed = true;
+    }
+    if ui.small_button(icons::COPY).on_hover_text(format!("Copy {hex}")).clicked() {
+        ui.ctx().copy_text(hex);
+    }
     if changed {
         *c = rgb.map(|v| v as f32 / 255.0);
     }
@@ -1131,6 +1205,8 @@ pub(crate) enum ShelfItem {
     Library(usize),
     /// A smart material the user saved or downloaded (`user_smarts`).
     UserSmart(usize),
+    /// An image on the shelf (`ImageShelf::items`): a fill layer, or a decal on the 3D view.
+    Image(usize),
 }
 
 /// A layer being dragged in the layer stack.
@@ -1236,7 +1312,7 @@ impl PainterApp {
     /// window with it open (offscreen UI tests).
     #[cfg(test)]
     pub(crate) fn test_show_custom(&mut self) {
-        self.show_bake = true;
+        self.set_baking(true);
         self.add_custom_map(bake::CustomKind::Flow);
         self.add_custom_map(bake::CustomKind::Deposit);
         self.bake_settings.custom[0].name = "Rain from above".into();
@@ -1248,7 +1324,7 @@ impl PainterApp {
     #[cfg(test)]
     pub(crate) fn test_custom_mask(&mut self) {
         use crate::engine::gin;
-        self.show_bake = false;
+        self.set_baking(false);
         let fill = FillParams { mat: MatValues { color: [0.8, 0.6, 0.3], ..Default::default() }, ..Default::default() };
         let idx = self.engine.add_fill_layer(self.engine.layers.len(), None, "Sand".into(), fill, &mut self.undo);
         let mut g = GenKind::CustomMap.default_generator();
@@ -1263,7 +1339,7 @@ impl PainterApp {
     /// Opens or closes the bake window (offscreen UI tests).
     #[cfg(test)]
     pub(crate) fn test_set_bake_window(&mut self, open: bool) {
-        self.show_bake = open;
+        self.set_baking(open);
     }
 
     /// Shows smart materials on the shelf, the bake window, and selects the
@@ -1272,7 +1348,7 @@ impl PainterApp {
     #[cfg(test)]
     pub(crate) fn test_show_missing(&mut self) {
         self.shelf.cat = ShelfCat::SmartMaterials;
-        self.show_bake = true;
+        self.set_baking(true);
         let k = presets::SMART_MATERIALS.iter().position(|s| s.needs_maps() & (1 << 5) != 0).expect("a smart material with edge wear");
         let at = self.engine.layers.len();
         let folder = add_smart_material(&mut self.engine, &mut self.undo, &presets::SMART_MATERIALS[k], at, None);
@@ -1439,8 +1515,7 @@ impl PainterApp {
             bake_job: None,
             bake_res_override: None,
             baker,
-            show_bake: false,
-            shelf: Shelf { cat: ShelfCat::SmartMaterials, search: String::new(), kind: None, icon_size: 72.0, smart, materials, generators, brushes, textures },
+            shelf: Shelf { cat: ShelfCat::SmartMaterials, search: String::new(), kind: None, icon_size: 72.0, smart, materials, generators, brushes, textures, images: images::ImageShelf::start(ctx) },
             shelf_previews: Some(shelf_previews),
             export: ExportDialog::new("MaterialBall".into()),
             prefs_applied: prefs.clone(),
@@ -1461,6 +1536,7 @@ impl PainterApp {
             path: Default::default(),
             clone: Default::default(),
             stencil: Default::default(),
+            decal_gizmo: Default::default(),
             bake_preview: Default::default(),
             custom_ui: Default::default(),
             spp: Default::default(),
@@ -1504,6 +1580,11 @@ impl PainterApp {
             sets: Default::default(),
             pressure: 1.0,
             line_anchor: None,
+            clipboard: Default::default(),
+            brush_preview: Default::default(),
+            orbit_snap: None,
+            bake_objects: Default::default(),
+            multi: None,
         };
         app.apply_startup_preferences(ctx);
         if app.prefs.check_updates {
@@ -1884,16 +1965,39 @@ impl PainterApp {
                 }
                 Action::SaveSmart => self.save_smart_material(ctx),
                 Action::Duplicate => {
-                    if let Some(i) = self.engine.duplicate_layer(self.selected, &mut self.undo) {
-                        self.selected = i;
+                    // Top down, so each copy (inserted above its layer) leaves the ones below in place.
+                    let tops = self.selection_tops();
+                    self.undo.begin_group(format!("Duplicate {} layers", tops.len()));
+                    let mut ids = Vec::new();
+                    for &i in tops.iter().rev() {
+                        if let Some(n) = self.engine.duplicate_layer(i, &mut self.undo) {
+                            ids.push(self.engine.layers[n].id);
+                        }
                     }
+                    self.undo.end_group();
+                    ids.reverse();
+                    self.select_ids(&ids);
                 }
                 Action::Delete => {
-                    self.engine.delete_layer(self.selected, &mut self.undo);
-                    self.selected = self.selected.min(self.engine.layers.len().saturating_sub(1));
+                    let tops = self.selection_tops();
+                    self.undo.begin_group(format!("Delete {} layers", tops.len()));
+                    for &i in tops.iter().rev() {
+                        self.engine.delete_layer(i, &mut self.undo);
+                    }
+                    self.undo.end_group();
+                    self.selected = tops.first().copied().unwrap_or(self.selected).min(self.engine.layers.len().saturating_sub(1));
                     self.target = StrokeTarget::Content;
                 }
                 Action::Clear => self.engine.clear_layer(self.selected, &mut self.undo),
+                Action::CopyLayer => {
+                    self.copy_layer(ctx);
+                }
+                Action::CutLayer => {
+                    if self.copy_layer(ctx) {
+                        self.pending.push(Action::Delete);
+                    }
+                }
+                Action::PasteLayers => self.paste_layers(),
                 // Shelf content added by clicking or dropping on a view goes
                 // on top of the stack, outside any folder.
                 Action::AddOnTop(item) => {
@@ -1930,7 +2034,20 @@ impl PainterApp {
                             self.apply_smart_material(&path, at, parent);
                         }
                     }
+                    ShelfItem::Image(i) => {
+                        if let Some(path) = self.shelf_image_path(i) {
+                            self.add_image_layer(&path, at, parent);
+                        }
+                    }
                 },
+                Action::PlaceDecal { path, at, mask } => self.place_decal(&path, at, mask),
+                Action::DecalMask { idx, mask, invert } => {
+                    if let Err(e) = self.engine.set_decal_mask(idx, mask, invert, &mut self.undo) {
+                        self.status = e;
+                    }
+                }
+                Action::ImageMask(path) => self.image_mask(&path),
+                Action::ImageToChannel { path, ch } => self.image_to_channel(&path, ch),
                 Action::AddGraphLayer => self.add_graph_layer(None, at, parent),
                 Action::AddGraphPreset(i) => {
                     if let Some(p) = crate::graph::presets::PRESETS.get(i) {
@@ -1989,9 +2106,25 @@ impl PainterApp {
                     }
                 }
                 Action::MoveTo { from, drop } => {
-                    if let Some(i) = self.engine.move_to(from, drop, &mut self.undo) {
-                        self.selected = i;
+                    // A selected layer dragged takes the other selected ones along,
+                    // bottom first, so they keep their order where they land.
+                    let target = match drop {
+                        Drop::Above(id) | Drop::Below(id) | Drop::Into(id) => id,
+                    };
+                    let tops = self.selection_tops();
+                    let ids: Vec<u64> = if tops.contains(&from) {
+                        tops.iter().map(|&i| self.engine.layers[i].id).filter(|&id| id != target).collect()
+                    } else {
+                        self.engine.layers.get(from).map(|l| l.id).into_iter().collect()
+                    };
+                    self.undo.begin_group(format!("Move {} layers", ids.len()));
+                    for &id in &ids {
+                        if let Some(i) = self.engine.index_of(id) {
+                            self.engine.move_to(i, drop, &mut self.undo);
+                        }
                     }
+                    self.undo.end_group();
+                    self.select_ids(&ids);
                 }
                 Action::SetResolution(r) => {
                     if let Err(e) = self.engine.set_resolution(r, &self.gpu_mesh, &mut self.undo) {
@@ -2210,13 +2343,13 @@ impl PainterApp {
             let step = if i.consume_shortcut(&KeyboardShortcut::new(Modifiers::COMMAND, Key::PageDown)) {
                 1
             } else if i.consume_shortcut(&KeyboardShortcut::new(Modifiers::COMMAND, Key::PageUp)) {
-                Workspace::ALL.len() - 1
+                Workspace::TABS.len() - 1
             } else {
                 0
             };
             if step > 0 {
-                let at = Workspace::ALL.iter().position(|w| *w == self.workspace).unwrap_or(0);
-                self.workspace = Workspace::ALL[(at + step) % Workspace::ALL.len()];
+                let at = Workspace::TABS.iter().position(|w| *w == self.workspace).unwrap_or(0);
+                self.workspace = Workspace::TABS[(at + step) % Workspace::TABS.len()];
             }
         });
         if ctx.egui_wants_keyboard_input() {
@@ -2464,10 +2597,11 @@ impl PainterApp {
             // Workspace tabs.
             ui.add_space(24.0);
             ui.separator();
-            for ws in Workspace::ALL {
+            for ws in Workspace::TABS {
                 let resp = theme::pill(ui, &theme::with_icon(ws.icon(), ws.name()), self.workspace == ws);
                 let keys = match ws {
                     Workspace::Designer => "Ctrl+G opens the selected layer's graph; Ctrl+PageUp / PageDown switch workspaces",
+                    Workspace::Bake => "Bake mesh maps: click objects in the view to bake them on their own; Ctrl+PageUp / PageDown switch workspaces",
                     _ => "Ctrl+PageUp / PageDown switch workspaces",
                 };
                 if resp.on_hover_text(keys).clicked() {
@@ -2487,17 +2621,18 @@ impl PainterApp {
         let has = self.selected < self.engine.layers.len();
         let is_paint = has && self.engine.layers[self.selected].is_paint();
         let has_mask = has && self.engine.layers[self.selected].mask.is_some();
+        let can_paste = self.clipboard.has_layers();
         let mut item = |ui: &mut egui::Ui, enabled: bool, text: &str, action: fn() -> Action| {
             if ui.add_enabled(enabled, egui::Button::new(text)).clicked() {
                 self.pending.push(action());
                 ui.close();
             }
         };
-        item(ui, true, "Add paint layer", || Action::AddPaint);
-        item(ui, true, "Add fill layer", || Action::AddFill(FillParams::default(), "Fill layer".into()));
+        item(ui, true, "Add paint layer (Ctrl+Shift+N)", || Action::AddPaint);
+        item(ui, true, "Add fill layer (Ctrl+Shift+F)", || Action::AddFill(FillParams::default(), "Fill layer".into()));
         item(ui, true, "Add graph fill layer", || Action::AddGraphLayer);
         item(ui, true, "Add folder", || Action::AddFolder);
-        item(ui, has, "Group into folder", || Action::GroupIntoFolder);
+        item(ui, has, "Group into folder (Ctrl+Shift+G)", || Action::GroupIntoFolder);
         ui.separator();
         item(ui, has && !has_mask, "Add black mask", || Action::AddMask { white: false });
         item(ui, has && !has_mask, "Add white mask", || Action::AddMask { white: true });
@@ -2506,9 +2641,12 @@ impl PainterApp {
         item(ui, has_mask, "Remove mask", || Action::RemoveMask);
         ui.separator();
         item(ui, has, "Save as smart material", || Action::SaveSmart);
-        item(ui, has, "Duplicate layer", || Action::Duplicate);
+        item(ui, has, "Copy layer (Ctrl+C)", || Action::CopyLayer);
+        item(ui, has, "Cut layer (Ctrl+X)", || Action::CutLayer);
+        item(ui, can_paste, "Paste layer (Ctrl+V)", || Action::PasteLayers);
+        item(ui, has, "Duplicate layer (Ctrl+D)", || Action::Duplicate);
         item(ui, is_paint, "Clear layer", || Action::Clear);
-        item(ui, has, "Delete layer", || Action::Delete);
+        item(ui, has, "Delete layer (Del)", || Action::Delete);
     }
 
     fn context_toolbar(&mut self, ui: &mut egui::Ui) {
@@ -2691,7 +2829,7 @@ impl PainterApp {
                         resp
                     };
                     s(ui, "Size", &mut self.brush.size, 2.0..=800.0, false)
-                        .on_hover_text("Brush size ([ and ] to shrink / grow, Ctrl+right-drag in the view)");
+                        .on_hover_text("Brush size ([ and ] to shrink / grow, Ctrl+Shift+right-drag in the view)");
                     s(ui, "Flow", &mut self.brush.flow, 0.01..=1.0, true);
                     s(ui, "Stroke opacity", &mut self.brush.opacity, 0.01..=1.0, true);
                     s(ui, "Hardness", &mut self.brush.hardness, 0.0..=0.99, true);
@@ -2740,8 +2878,8 @@ impl PainterApp {
         if theme::icon_button(ui, icons::CUBE_TRANSPARENT, self.view.show_wire_3d, 34.0).on_hover_text("Wireframe in the 3D view (W)").clicked() {
             self.view.show_wire_3d = !self.view.show_wire_3d;
         }
-        if theme::icon_button(ui, icons::FIRE, self.show_bake, 34.0).on_hover_text("Bake mesh maps…").clicked() {
-            self.show_bake = !self.show_bake;
+        if theme::icon_button(ui, icons::FIRE, self.baking(), 34.0).on_hover_text("Bake mesh maps…").clicked() {
+            self.set_baking(!self.baking());
         }
         if theme::icon_button(ui, icons::EXPORT, self.export.open, 34.0).on_hover_text("Export textures… (Ctrl+Shift+E)").clicked() {
             self.export.open = !self.export.open;
@@ -2871,10 +3009,11 @@ impl PainterApp {
             _ => None,
         };
         let selected = idx == self.selected;
+        let in_selection = self.is_selected(idx);
         let base_id = ui.scope_id().with(("layer", id));
 
         let painter = ui.painter_at(rect);
-        let bg = if selected {
+        let bg = if in_selection {
             theme::SELECT_BG
         } else if resp.hovered() {
             theme::WIDGET
@@ -2999,7 +3138,8 @@ impl PainterApp {
             if self.selected != idx || matches!(self.target, StrokeTarget::BakeFix(_)) {
                 self.target = StrokeTarget::Content;
             }
-            self.selected = idx;
+            let mods = ui.input(|i| i.modifiers);
+            self.click_layer(idx, mods.command, mods.shift);
         }
 
         // Drag to reorder: the top or bottom part of a row drops above or below
@@ -3064,7 +3204,10 @@ impl PainterApp {
             }
         }
         resp.context_menu(|ui| {
-            self.selected = idx;
+            // Right-clicking one of several selected layers acts on all of them.
+            if !self.is_selected(idx) {
+                self.selected = idx;
+            }
             self.layer_menu_items(ui);
         });
     }
@@ -3099,7 +3242,7 @@ impl PainterApp {
 
             section(ui, "Mesh maps");
             if ui.button("Open baker…").clicked() {
-                self.show_bake = true;
+                self.set_baking(true);
             }
         });
     }
@@ -3275,7 +3418,7 @@ impl PainterApp {
 
             section(ui, "Key light");
             ui.checkbox(&mut v.key.on, theme::with_icon(icons::SUN, "Directional light with shadows"))
-                .on_hover_text("A sun-like light on top of the environment: crisp highlights and contact shadows. It turns with the environment rotation (Shift+right-drag).");
+                .on_hover_text("A sun-like light on top of the environment: crisp highlights and contact shadows. It turns with the environment rotation (Ctrl+right-drag).");
             if v.key.on {
                 slider(ui, "Intensity", &mut v.key.intensity, 0.0..=8.0);
                 slider(ui, "Direction", &mut v.key.azimuth, -180.0..=180.0);
@@ -3343,7 +3486,7 @@ impl PainterApp {
     fn mesh_maps_panel(&mut self, ui: &mut egui::Ui) {
         ui.horizontal(|ui| {
             if ui.add(egui::Button::new(egui::RichText::new("Bake mesh maps…").strong()).min_size(vec2(130.0, 24.0))).clicked() {
-                self.show_bake = true;
+                self.set_baking(true);
             }
             if let Some((p, what)) = self.bake_progress() {
                 ui.add(egui::ProgressBar::new(p).text(format!("{what} {:.0}%", p * 100.0)));
@@ -3483,28 +3626,34 @@ impl PainterApp {
         });
     }
 
-    fn bake_window(&mut self, ctx: &egui::Context) {
+    /// The Bake workspace: the objects on the left (click one in the view to
+    /// leave it out of the others' shadows), the 3D view, the bake settings on
+    /// the right. Nothing paints here.
+    fn bake_workspace(&mut self, ui: &mut egui::Ui) {
         const BAKE_WIDTH: f32 = 520.0;
-        let mut open = self.show_bake;
-        // Against the right edge, so the 3D view (and the gizmos in it) stays visible.
-        let screen = ctx.content_rect();
-        egui::Window::new("Bake Mesh Maps")
-            .open(&mut open)
-            .collapsible(false)
+        egui::Panel::left("bake_objects")
+            .exact_size(230.0)
             .resizable(false)
-            // A fixed width (text wraps to it), so nothing inside can widen the window or
-            // leave the bars above narrower than what's below them.
-            .min_width(BAKE_WIDTH)
-            .max_width(BAKE_WIDTH)
-            .default_pos(egui::pos2((screen.max.x - BAKE_WIDTH - 30.0).max(screen.min.x), screen.min.y + 60.0))
-            .show(ctx, |ui| {
-            ui.set_width(BAKE_WIDTH);
+            .frame(theme::card(theme::PANEL).inner_margin(egui::Margin::symmetric(10, 8)))
+            .show(ui, |ui| self.bake_objects_ui(ui));
+        egui::Panel::right("bake_settings")
+            .exact_size(BAKE_WIDTH)
+            .resizable(false)
+            .frame(theme::card(theme::PANEL).inner_margin(egui::Margin::symmetric(10, 8)))
+            .show(ui, |ui| {
+                egui::Panel::bottom("bake_buttons").frame(egui::Frame::new().inner_margin(egui::Margin::symmetric(0, 6))).show(ui, |ui| self.bake_buttons(ui));
+                egui::CentralPanel::default().frame(egui::Frame::new()).show(ui, |ui| self.bake_settings_ui(ui));
+            });
+        egui::CentralPanel::default().frame(egui::Frame::new().fill(theme::BG).inner_margin(egui::Margin::same(4))).show(ui, |ui| {
+            self.view_pane(ui, ViewKind::V3d);
+        });
+    }
+
+    fn bake_settings_ui(&mut self, ui: &mut egui::Ui) {
             self.preview_bar(ui);
-            // The settings scroll within the screen; the Bake button stays below them.
-            let settings_height = (screen.height() - 260.0).max(200.0);
-            egui::ScrollArea::vertical().max_height(settings_height).auto_shrink([false, true]).show(ui, |ui| {
-            // Inside the scroll area too: text wraps here instead of running past the window.
-            ui.set_max_width(BAKE_WIDTH - 14.0);
+            egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
+            // Inside the scroll area too: text wraps here instead of running past the panel.
+            ui.set_max_width(ui.available_width() - 14.0);
             let s = &mut self.bake_settings;
             section(ui, "Source");
             ui.horizontal(|ui| {
@@ -3681,8 +3830,10 @@ impl PainterApp {
             });
 
             });
+    }
 
-            ui.separator();
+    /// Bake (this set or all of them) and the bake's progress.
+    fn bake_buttons(&mut self, ui: &mut egui::Ui) {
             ui.horizontal_wrapped(|ui| {
                 let busy = self.bake_job.is_some();
                 let sets = self.mesh.sets.len();
@@ -3707,8 +3858,6 @@ impl PainterApp {
                     ui.label(egui::RichText::new("Painted fixes and levels are kept when you re-bake.").small().color(theme::TEXT_DIM));
                 }
             });
-        });
-        self.show_bake = open;
     }
 
     fn fix_properties(&mut self, ui: &mut egui::Ui, map: usize) {
@@ -3841,6 +3990,8 @@ impl PainterApp {
                     // Only a file can be read again; graph outputs have none.
                     let opacity_source =
                         self.engine.layers[idx].images[crate::engine::OPACITY].as_ref().filter(|im| !im.encoded.is_empty()).map(|im| im.source);
+                    // The part of the image a decal mask reads.
+                    let decal_source = self.engine.layers[idx].images[0].as_ref().map_or(crate::engine::ImageSource::Auto, |im| im.source);
                     let graph_name = match &self.engine.layers[idx].content {
                         Content::Fill(f) => f.graph.map(|g| self.graphs.doc(g).map_or("(missing)".to_string(), |d| d.graph.name.clone())),
                         _ => None,
@@ -3867,6 +4018,7 @@ impl PainterApp {
                         if graph_name.is_none() {
                         section(ui, "Images");
                         let shelf_textures = &self.shelf.textures;
+                        let shelf_images = &self.shelf.images.items;
                         for (ch, label) in ["Color", "Roughness", "Metallic", "Height", "Opacity", "Emission", "Normal", "Specular"].into_iter().enumerate() {
                             // A shelf texture dropped on the row feeds the channel.
                             let row = ui.scope(|ui| labeled(ui, label, |ui| {
@@ -3911,11 +4063,17 @@ impl PainterApp {
                             .response
                             .rect;
                             let drop = ui.interact(row, ui.scope_id().with(("image_drop", ch)), Sense::hover());
-                            if let Some(ShelfItem::Texture(_)) = drop.dnd_hover_payload::<ShelfItem>().as_deref() {
+                            if let Some(ShelfItem::Texture(_) | ShelfItem::Image(_)) = drop.dnd_hover_payload::<ShelfItem>().as_deref() {
                                 ui.painter().rect_stroke(row.expand(1.0), 0.0, Stroke::new(2.0, theme::ACCENT), egui::StrokeKind::Inside);
                             }
-                            if let Some(ShelfItem::Texture(texture)) = dnd_release::<ShelfItem>(&drop).as_deref() {
-                                self.pending.push(Action::TextureToChannel { texture: *texture, ch });
+                            match dnd_release::<ShelfItem>(&drop).as_deref() {
+                                Some(ShelfItem::Texture(texture)) => self.pending.push(Action::TextureToChannel { texture: *texture, ch }),
+                                Some(ShelfItem::Image(i)) => {
+                                    if let Some(path) = shelf_images.get(*i).map(|im| im.path.clone()) {
+                                        self.pending.push(Action::ImageToChannel { path, ch });
+                                    }
+                                }
+                                _ => {}
                             }
                             // Opacity is one value: pick the part of the image it reads.
                             if let (crate::engine::OPACITY, Some(current)) = (ch, opacity_source) {
@@ -3941,12 +4099,20 @@ impl PainterApp {
                                     }
                                 });
                             });
-                            dirty |= labeled(ui, "Tiling", |ui| {
-                                ui.add(egui::Slider::new(&mut f.tiling, 0.05..=64.0).logarithmic(true).max_decimals(2)).changed()
-                            });
-                            dirty |= slider(ui, "Rotation", &mut f.rotation, -180.0..=180.0);
-                            dirty |= slider(ui, "Offset U", &mut f.offset[0], -1.0..=1.0);
-                            dirty |= slider(ui, "Offset V", &mut f.offset[1], -1.0..=1.0);
+                            if f.projection == Projection::Decal {
+                                let mut change = None;
+                                dirty |= Self::decal_controls(ui, f, &mut self.decal_gizmo.mode, decal_source, &mut change);
+                                if let Some((mask, invert)) = change {
+                                    self.pending.push(Action::DecalMask { idx, mask, invert });
+                                }
+                            } else {
+                                dirty |= labeled(ui, "Tiling", |ui| {
+                                    ui.add(egui::Slider::new(&mut f.tiling, 0.05..=64.0).logarithmic(true).max_decimals(2)).changed()
+                                });
+                                dirty |= slider(ui, "Rotation", &mut f.rotation, -180.0..=180.0);
+                                dirty |= slider(ui, "Offset U", &mut f.offset[0], -1.0..=1.0);
+                                dirty |= slider(ui, "Offset V", &mut f.offset[1], -1.0..=1.0);
+                            }
                             if f.projection == Projection::Triplanar {
                                 dirty |= slider(ui, "Blend sharpness", &mut f.tri_sharpness, 1.0..=16.0);
                             }
@@ -4025,7 +4191,7 @@ impl PainterApp {
                     .color(Color32::from_rgb(240, 190, 90)),
             );
             if ui.button("Open the baker").clicked() {
-                self.show_bake = true;
+                self.set_baking(true);
             }
         });
     }
@@ -4405,6 +4571,7 @@ impl PainterApp {
                     (ShelfCat::Textures, icons::IMAGES, "Textures", crate::textures::TEXTURES.len()),
                     (ShelfCat::Graphs, icons::SPARKLE, "Graphs", self.graphs.shelf.len()),
                     (ShelfCat::Downloaded, icons::DOWNLOAD_SIMPLE, "Downloaded", self.library.local.len()),
+                    (ShelfCat::Images, icons::STICKER, "Images", self.shelf.images.items.len()),
                 ] {
                     let on = self.shelf.cat == cat;
                     let color = if on { Color32::WHITE } else { theme::TEXT };
@@ -4447,6 +4614,7 @@ impl PainterApp {
                         ShelfCat::Textures => "Double-click or drag to add as a height fill layer. Right-click to put it on the selected fill layer.",
                         ShelfCat::Graphs => "Material graphs you saved or downloaded. Double-click or drag onto a view to add as a graph fill layer. Right-click to share.",
                         ShelfCat::Downloaded => "Free materials from the asset library. Double-click or drag onto a view to add as a fill layer.",
+                        ShelfCat::Images => "Drop images on the window to add them. Drag onto the 3D view to place a decal, onto Layers for a fill layer. Right-click for masks and more.",
                     };
                     if matches!(self.shelf.cat, ShelfCat::SmartMaterials | ShelfCat::Materials | ShelfCat::Downloaded) {
                         let text = self.shelf.kind.map_or("All types", |k| k.name());
@@ -4543,6 +4711,7 @@ impl PainterApp {
                                     });
                                 }
                             }
+                            ShelfCat::Images => self.images_grid(ui, icon, &search),
                             ShelfCat::Downloaded => {
                                 self.library.ensure_local(ui.ctx());
                                 if self.library.local.is_empty() {
@@ -4954,7 +5123,7 @@ impl PainterApp {
             }
         }
         // A cage only exists for high-poly bakes.
-        if !(self.show_bake && c.show && self.bake_settings.high_poly.is_some()) {
+        if !(self.workspace == Workspace::Bake && c.show && self.bake_settings.high_poly.is_some()) {
             if self.overlays.is_set(OverlaySlot::Cage) {
                 self.overlays.clear(OverlaySlot::Cage);
                 ctx.request_repaint();
@@ -5424,14 +5593,27 @@ impl PainterApp {
         // Navigation.
         match kind {
             ViewKind::V3d => {
-                let orbit = (resp.dragged_by(B::Primary) && mods.alt)
-                    || (resp.dragged_by(B::Secondary) && !mods.alt && !mods.shift && !mods.ctrl);
+                // Shift orbits in 45° steps, Ctrl turns the lights, Ctrl+Shift+right-drag
+                // sizes the brush. The middle button always pans (with Ctrl: the lights).
+                let orbit = (resp.dragged_by(B::Primary) && mods.alt) || (resp.dragged_by(B::Secondary) && !mods.alt && !mods.ctrl);
                 if orbit {
                     let k = 0.008 * self.prefs.orbit_speed;
-                    self.cam.yaw -= delta.x * k;
-                    self.cam.pitch = (self.cam.pitch + delta.y * k).clamp(-1.55, 1.55);
+                    if mods.shift {
+                        let step = std::f32::consts::FRAC_PI_4;
+                        let raw = self.orbit_snap.get_or_insert((self.cam.yaw, self.cam.pitch));
+                        raw.0 -= delta.x * k;
+                        raw.1 = (raw.1 + delta.y * k).clamp(-1.55, 1.55);
+                        self.cam.yaw = (raw.0 / step).round() * step;
+                        self.cam.pitch = ((raw.1 / step).round() * step).clamp(-1.55, 1.55);
+                    } else {
+                        self.cam.yaw -= delta.x * k;
+                        self.cam.pitch = (self.cam.pitch + delta.y * k).clamp(-1.55, 1.55);
+                    }
                 }
-                if middle_drag {
+                if !(orbit && mods.shift) {
+                    self.orbit_snap = None;
+                }
+                if middle_drag && !mods.ctrl {
                     let (right, up) = self.cam.basis();
                     let k = self.cam.dist * 0.0016;
                     self.cam.target += (-right * delta.x + up * delta.y) * k;
@@ -5439,10 +5621,10 @@ impl PainterApp {
                 if resp.dragged_by(B::Secondary) && mods.alt {
                     self.cam.dist = (self.cam.dist * (delta.y * 0.01).exp()).clamp(0.3, 40.0);
                 }
-                if resp.dragged_by(B::Secondary) && mods.shift {
+                if (resp.dragged_by(B::Secondary) || middle_drag) && mods.ctrl && !mods.shift {
                     self.view.env_rotation += delta.x * 0.01;
                 }
-                if resp.dragged_by(B::Secondary) && mods.ctrl {
+                if resp.dragged_by(B::Secondary) && mods.ctrl && mods.shift {
                     self.brush.size = (self.brush.size + delta.x).clamp(2.0, 800.0);
                     self.brush.hardness = (self.brush.hardness - delta.y * 0.005).clamp(0.0, 0.99);
                 }
@@ -5485,13 +5667,23 @@ impl PainterApp {
         if navigating && self.stroke.is_none() {
             return;
         }
-        // Hold S to place the stencil.
-        if self.stroke.is_none() && self.stencil_input(ui, rect, resp) {
+        // Hold S to place the stencil, D to move the selected decal.
+        if self.stroke.is_none() && !self.baking() && self.stencil_input(ui, rect, resp) {
+            return;
+        }
+        if self.stroke.is_none() && !self.baking() && self.decal_input(ui, kind, rect, resp) {
             return;
         }
         if kind == ViewKind::V3d && !mods.alt {
             let cursor = hover.filter(|p| rect.contains(*p)).map(local);
             if self.gizmo_input(ui, cursor, pressed, down) {
+                return;
+            }
+            if self.stroke.is_none() && self.decal_gizmo_input(ui, cursor, pressed, down) {
+                return;
+            }
+            // The decal's gizmo has the view: no painting on the decal itself.
+            if self.decal_owns_view(kind) {
                 return;
             }
         }
@@ -5501,6 +5693,14 @@ impl PainterApp {
             if self.cage_brush_input(ui, at.map(local), at, down) {
                 return;
             }
+        }
+        // The Bake workspace never paints: a click switches an object between
+        // baked with the others and on its own.
+        if self.baking() {
+            if kind == ViewKind::V3d && !mods.alt {
+                self.bake_object_input(hover.filter(|p| rect.contains(*p)).map(local), resp);
+            }
+            return;
         }
 
         // The path tool places and drags points instead of painting.
@@ -5590,11 +5790,13 @@ impl PainterApp {
                 let anchor = self.line_anchor.filter(|a| mods.shift && a.view == kind && a.key == self.view_key(kind));
                 match anchor {
                     Some(a) => {
+                        // Ctrl+Shift: snapped to the object's axes, edges or 45° steps.
+                        let end = self.line_end(kind, a.at, local(p), mods.ctrl);
                         self.try_begin_stroke(kind, a.at);
                         if let Some(s) = &mut self.stroke {
-                            s.lazy = local(p);
+                            s.lazy = end;
                         }
-                        self.continue_stroke(local(p));
+                        self.continue_stroke(end);
                     }
                     None => self.try_begin_stroke(kind, local(p)),
                 }
@@ -5623,11 +5825,25 @@ impl PainterApp {
         if let Some(k) = drop_set {
             self.sets.hover = Some(k);
         }
+        if kind == ViewKind::V3d {
+            self.shelf.images.view3d = Some(rect);
+        }
         if let Some(item) = dnd_release::<ShelfItem>(&resp) {
             if let Some(k) = drop_set {
                 self.switch_set(k);
             }
-            self.pending.push(Action::AddOnTop(*item));
+            // An image dropped on the 3D view lands as a decal where it was dropped.
+            let decal = match (*item, kind, ui.ctx().pointer_interact_pos()) {
+                (ShelfItem::Image(i), ViewKind::V3d, Some(p)) => self.shelf_image_path(i).map(|path| (path, p)),
+                _ => None,
+            };
+            match decal {
+                Some((path, p)) => {
+                    let at = Vec2::new((p.x - rect.min.x) * self.ppp, (p.y - rect.min.y) * self.ppp);
+                    self.pending.push(Action::PlaceDecal { path, at: Some(at), mask: false });
+                }
+                None => self.pending.push(Action::AddOnTop(*item)),
+            }
         }
         self.update_poly_highlight();
 
@@ -5671,6 +5887,7 @@ impl PainterApp {
         };
         painter.image(id, rect, uv, Color32::WHITE);
         self.draw_stencil(&painter, rect);
+        self.draw_decal(&painter, kind, rect);
         self.draw_path(&painter, kind, rect);
         self.draw_clone_source(&painter, kind, rect, resp.hover_pos());
         self.draw_gizmo(&painter, kind, rect);
@@ -5700,6 +5917,7 @@ impl PainterApp {
             let what = match (*item, set) {
                 (ShelfItem::Generator(_), _) => "Drop to mask the selected layer".to_owned(),
                 (ShelfItem::Brush(_), _) => "Drop to paint with this brush tip".to_owned(),
+                (ShelfItem::Image(_), _) if kind == ViewKind::V3d => "Drop to place as a decal".to_owned(),
                 (_, Some(name)) => format!("Drop to add to {name}"),
                 _ => "Drop to add".to_owned(),
             };
@@ -5707,9 +5925,9 @@ impl PainterApp {
             painter.text(rect.center_bottom() - vec2(0.0, 24.0), egui::Align2::CENTER_CENTER, what, egui::FontId::proportional(13.0), Color32::WHITE);
         }
 
-        // Brush cursor.
+        // Brush cursor (not while the decal's gizmo has the view).
         let alt = ui.input(|i| i.modifiers.alt);
-        if let Some(p) = resp.hover_pos() {
+        if let Some(p) = resp.hover_pos().filter(|_| !self.decal_owns_view(kind) && !self.baking()) {
             if self.tool != Tool::Picker && !alt && self.paint_blocked().is_some() {
                 ui.ctx().set_cursor_icon(egui::CursorIcon::NotAllowed);
                 let note = format!("No painting in {}", self.mode_name(self.view.mode));
@@ -5721,12 +5939,17 @@ impl PainterApp {
             } else if self.tool == Tool::PolyFill && !alt {
                 ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
             } else if !alt {
-                let r = self.brush.size * 0.5;
-                painter.circle_stroke(p, r + 1.0, Stroke::new(1.0, Color32::from_black_alpha(140)));
-                painter.circle_stroke(p, r, Stroke::new(1.0, Color32::from_white_alpha(220)));
-                let inner = r * self.brush.hardness;
-                if inner > 2.0 {
-                    painter.circle_stroke(p, inner, Stroke::new(1.0, Color32::from_white_alpha(70)));
+                // Shift: the straight line about to be painted, with its stamps.
+                let (shift, ctrl) = ui.input(|i| (i.modifiers.shift, i.modifiers.ctrl));
+                let local = Vec2::new((p.x - rect.min.x) * self.ppp, (p.y - rect.min.y) * self.ppp);
+                let anchor = self.line_anchor.filter(|a| shift && self.stroke.is_none() && a.view == kind && a.key == self.view_key(kind));
+                match anchor {
+                    Some(a) => {
+                        let end = self.line_end(kind, a.at, local, ctrl);
+                        self.draw_line_preview(&painter, rect, kind, a.at, end);
+                        self.draw_brush_outline(&painter, rect, kind, rect.min + vec2(end.x, end.y) / self.ppp);
+                    }
+                    None => self.draw_brush_outline(&painter, rect, kind, p),
                 }
                 ui.ctx().set_cursor_icon(egui::CursorIcon::Crosshair);
                 if let Some(s) = self.stroke.as_ref().filter(|s| s.view == kind && self.brush.stabilize > 0.0) {
@@ -5826,14 +6049,20 @@ impl PainterApp {
                 for (k, v) in [
                     ("LMB", "Paint / erase"),
                     ("Alt + LMB  or  RMB", "Orbit (3D) · pan (2D)"),
+                    ("Shift + RMB", "Orbit in 45° steps (3D)"),
                     ("MMB", "Pan"),
                     ("Alt + RMB / Wheel", "Zoom"),
-                    ("Shift + RMB", "Rotate environment"),
-                    ("Ctrl + RMB", "Brush size (→) / hardness (↑)"),
+                    ("Ctrl + RMB / MMB", "Rotate environment (lights)"),
+                    ("Ctrl + Shift + RMB", "Brush size (→) / hardness (↑)"),
                     ("Alt + double-click", "Set orbit center on the mesh"),
                     ("3D mouse", "Twist / tilt: turn · push: move · pull: zoom · side buttons: frame"),
                     ("[  ]", "Brush size"),
-                    ("Shift + click", "Straight line from the last stroke"),
+                    ("Shift + click", "Straight line from the last stroke (previewed while Shift is held)"),
+                    ("Ctrl + Shift + click", "Straight line snapped to the object's axes, its edges or 45°"),
+                    ("Ctrl+C / Ctrl+X / Ctrl+V", "Copy / cut / paste layers (folders too, across texture sets)"),
+                    ("Ctrl+D / Del", "Duplicate / delete the selected layer"),
+                    ("Ctrl+Shift+N / F / G", "New paint layer / fill layer / group into folder"),
+                    ("W / E / R (decal selected)", "Decal gizmo: move / rotate / scale"),
                     ("Ctrl+G", "Material Designer (the selected layer's graph)"),
                     ("Ctrl+PageUp / PageDown", "Switch workspace"),
                     ("1 / 2 / I", "Paint / Eraser / Pick material"),
@@ -5874,6 +6103,7 @@ impl eframe::App for PainterApp {
         self.poll_env();
         self.poll_hdri_thumbs(&ctx);
         self.poll_library(&ctx);
+        self.poll_images(&ctx);
         self.poll_updates();
         self.space_nav(&ctx);
         // Closing the window with unsaved changes asks first.
@@ -5904,7 +6134,9 @@ impl eframe::App for PainterApp {
         }
         self.path_keys(&ctx);
         self.update_live_path(&ctx);
+        self.decal_keys(&ctx);
         self.shortcuts(&ctx);
+        self.layer_keys(&ctx);
         self.process_actions(&ctx);
         self.process_mcp(&ctx);
 
@@ -5943,17 +6175,21 @@ impl eframe::App for PainterApp {
             Workspace::ShaderMaker => {
                 egui::CentralPanel::default().frame(egui::Frame::new().fill(theme::BG)).show(ui, |ui| self.shader_maker(ui));
             }
+            Workspace::Bake => {
+                egui::CentralPanel::default().frame(egui::Frame::new().fill(theme::BG)).show(ui, |ui| self.bake_workspace(ui));
+            }
         }
         if self.workspace != Workspace::Designer {
             self.graphs.editor.hovered = false;
         }
+        self.update_object_overlay();
         self.views_end_frame(&ctx);
         self.docks.save_if_changed(&ctx);
+        self.file_drops(&ctx);
 
         self.export_window(&ctx);
         self.preferences_window(&ctx);
         self.apply_preferences(&ctx);
-        self.bake_window(&ctx);
         self.spp_report_window(&ctx);
         self.help_window(&ctx);
         self.about_window(&ctx);
@@ -5972,5 +6208,19 @@ impl eframe::App for PainterApp {
         }
         let ms = start.elapsed().as_secs_f32() * 1000.0;
         self.frame_ms = self.frame_ms * 0.9 + ms * 0.1;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::parse_hex;
+
+    #[test]
+    fn hex_codes_read_in_every_form() {
+        assert_eq!(parse_hex("#FF8000"), Some([255, 128, 0]));
+        assert_eq!(parse_hex("ff8000"), Some([255, 128, 0]));
+        assert_eq!(parse_hex(" #f80 "), Some([255, 136, 0]));
+        assert_eq!(parse_hex("#FF80"), None);
+        assert_eq!(parse_hex("#GG0000"), None);
     }
 }

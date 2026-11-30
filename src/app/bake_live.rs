@@ -194,7 +194,7 @@ impl PainterApp {
 
     /// Advances the live preview; call every frame.
     pub(super) fn update_preview(&mut self, ctx: &egui::Context) {
-        if !(self.bake_preview.on && self.show_bake && self.bake_job.is_none()) {
+        if !(self.bake_preview.on && self.baking() && self.bake_job.is_none()) {
             if self.bake_job.is_none() {
                 self.end_preview(true);
             }
@@ -525,7 +525,7 @@ impl PainterApp {
 
     /// The custom map whose gizmo the 3D view shows: its index and settings.
     fn gizmo_slot(&self) -> Option<(usize, CustomMap)> {
-        if !self.show_bake {
+        if !self.baking() {
             return None;
         }
         let i = self.custom_pos(self.custom_ui.open?)?;

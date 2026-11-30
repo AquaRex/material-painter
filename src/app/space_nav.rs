@@ -5,9 +5,10 @@
 //! buttons frame the model (F).
 
 use super::PainterApp;
-use crate::spacemouse::SpaceMouse;
+use crate::spacemouse::{self, ConnectError, SpaceMouse};
 use crate::viewport::OrbitCam;
 use eframe::egui;
+use std::sync::mpsc;
 
 /// Deflection ignored around rest, so a resting hand doesn't drift the view.
 const DEADZONE: f32 = 0.04;
@@ -28,12 +29,14 @@ pub(super) struct SpaceNav {
     pub scan: bool,
     /// The window had focus last frame.
     focused: bool,
+    /// A look for a device running on a worker thread.
+    connecting: Option<mpsc::Receiver<Result<SpaceMouse, ConnectError>>>,
 }
 
 impl Default for SpaceNav {
     fn default() -> Self {
         // Looks once at start.
-        Self { device: None, problem: None, scan: true, focused: false }
+        Self { device: None, problem: None, scan: true, focused: false, connecting: None }
     }
 }
 
@@ -44,6 +47,7 @@ impl PainterApp {
             self.space.device = None;
             self.space.problem = None;
             self.space.scan = true;
+            self.space.connecting = None;
             return;
         }
         let focused = ctx.input(|i| i.focused);
@@ -54,14 +58,23 @@ impl PainterApp {
             self.space.problem = Some("The 3D mouse was disconnected.".into());
         }
         // A device plugged in later is found when the window gets focus back.
-        if self.space.device.is_none() && (std::mem::take(&mut self.space.scan) || regained) {
+        if self.space.device.is_none() && self.space.connecting.is_none() && (std::mem::take(&mut self.space.scan) || regained) {
             let wake = ctx.clone();
-            match SpaceMouse::connect(move || wake.request_repaint()) {
-                Ok(d) => {
+            self.space.connecting = Some(spacemouse::connect_in_background(move || wake.request_repaint()));
+        }
+        if let Some(rx) = &self.space.connecting {
+            match rx.try_recv() {
+                Ok(Ok(d)) => {
                     self.space.device = Some(d);
                     self.space.problem = None;
+                    self.space.connecting = None;
                 }
-                Err(e) => self.space.problem = Some(e.to_string()),
+                Ok(Err(e)) => {
+                    self.space.problem = Some(e.to_string());
+                    self.space.connecting = None;
+                }
+                Err(mpsc::TryRecvError::Disconnected) => self.space.connecting = None,
+                Err(mpsc::TryRecvError::Empty) => {}
             }
         }
         let Some(dev) = &self.space.device else { return };

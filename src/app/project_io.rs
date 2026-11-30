@@ -10,7 +10,7 @@
 
 use super::PainterApp;
 use crate::bake::{IdSource, Quality};
-use crate::engine::{Blend, Content, Engine, FillParams, Folder, GenKind, Generator, Layer, Levels, Mask, MatValues, Projection};
+use crate::engine::{Blend, Content, Decal, Engine, FillParams, Folder, GenKind, Generator, Layer, Levels, Mask, MatValues, Projection};
 use crate::environment::EnvSource;
 use crate::gpu::Tex;
 use crate::mesh::{Mesh, Vertex};
@@ -200,6 +200,16 @@ pub(super) fn fill_json(p: &FillParams) -> Value {
         "offset": p.offset,
         "triplanar_sharpness": p.tri_sharpness,
         "graph": p.graph,
+        "decal": {
+            "center": p.decal.center,
+            "normal": p.decal.normal,
+            "up": p.decal.up,
+            "size": p.decal.size,
+            "aspect": p.decal.aspect,
+            "depth": p.decal.depth,
+            "mask": p.decal.mask,
+            "invert": p.decal.invert,
+        },
     })
 }
 
@@ -235,6 +245,24 @@ pub(super) fn fill_from(v: &Value) -> FillParams {
         offset: arr(v, "offset", d.offset),
         tri_sharpness: f(v, "triplanar_sharpness", d.tri_sharpness),
         graph: v["graph"].as_u64(),
+        decal: decal_from(&v["decal"]),
+    }
+}
+
+fn decal_from(v: &Value) -> Decal {
+    let d = Decal::default();
+    let size = f(v, "size", d.size);
+    let aspect = f(v, "aspect", d.aspect);
+    Decal {
+        center: arr(v, "center", d.center),
+        normal: arr(v, "normal", d.normal),
+        up: arr(v, "up", d.up),
+        size,
+        aspect,
+        // Before depth was saved, a decal reached half its longer side.
+        depth: f(v, "depth", (size * aspect).max(size) * 0.5),
+        mask: b(v, "mask", false),
+        invert: b(v, "invert", false),
     }
 }
 
@@ -516,6 +544,7 @@ impl PainterApp {
             "edge_threshold": bs.edge_threshold, "edge_max_distance": bs.edge_max_distance,
             "edge_auto": bs.edge_auto, "hard_edge_angle": bs.hard_edge_angle,
             "match_by_name": bs.match_by_name,
+            "isolated": bs.isolated,
             "cage": bs.cage.as_ref().map(|p| p.display().to_string()),
             "average_normals": bs.average_normals,
             "ignore_backfaces": bs.ignore_backfaces,
@@ -657,6 +686,7 @@ impl PainterApp {
         bs.edge_auto = b(bv, "edge_auto", bs.edge_auto);
         bs.hard_edge_angle = f(bv, "hard_edge_angle", bs.hard_edge_angle);
         bs.match_by_name = b(bv, "match_by_name", bs.match_by_name);
+        bs.isolated = bv["isolated"].as_array().into_iter().flatten().filter_map(|n| n.as_str().map(str::to_owned)).collect();
         bs.cage = s(bv, "cage").map(PathBuf::from).filter(|p| p.is_file());
         bs.average_normals = b(bv, "average_normals", bs.average_normals);
         bs.ignore_backfaces = b(bv, "ignore_backfaces", bs.ignore_backfaces);
@@ -758,11 +788,14 @@ impl PainterApp {
                     None => None,
                 };
                 let mut images: [Option<crate::engine::FillImage>; crate::engine::CHANNELS] = Default::default();
+                // A decal's mask image is one channel, read like an opacity image.
+                let decal_mask = matches!(&content, Content::Fill(f) if f.projection == Projection::Decal && f.decal.mask);
                 for (k, iv) in lv["images"].as_array().into_iter().flatten().enumerate().take(crate::engine::CHANNELS) {
                     if !iv.is_null() {
                         let data = std::sync::Arc::new(r.blob(&iv["data"])?);
                         let source = crate::engine::ImageSource::from_name(s(iv, "source").unwrap_or(""));
-                        images[k] = Some(self.engine.decode_channel_image_from(k, s(iv, "name").unwrap_or("image").to_string(), data, source)?);
+                        let read_as = if k == 0 && decal_mask { crate::engine::OPACITY } else { k };
+                        images[k] = Some(self.engine.decode_channel_image_from(read_as, s(iv, "name").unwrap_or("image").to_string(), data, source)?);
                     }
                 }
                 let blend_name = s(lv, "blend").unwrap_or("Normal");

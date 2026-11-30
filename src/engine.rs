@@ -514,6 +514,48 @@ pub struct FillParams {
     pub tri_sharpness: f32,
     /// The material graph whose outputs fill the image slots (an app graph id).
     pub graph: Option<u64>,
+    /// Where a decal projection sits on the mesh.
+    pub decal: Decal,
+}
+
+/// A decal: the fill's images projected once from a rectangle laid on the
+/// surface, cut out by the color image's alpha. `rotation` turns it about its normal.
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub struct Decal {
+    pub center: [f32; 3],
+    /// Points out of the surface; the image is projected against it.
+    pub normal: [f32; 3],
+    /// The image's up direction, before `rotation`.
+    pub up: [f32; 3],
+    /// Height in world units.
+    pub size: f32,
+    /// Width over height.
+    pub aspect: f32,
+    /// How far in front of and behind its plane it reaches, in world units.
+    pub depth: f32,
+    /// The color image is a mask (decoded to one channel, see `Engine::set_decal_mask`):
+    /// it only says where the decal shows, and the layer's material fills that shape.
+    pub mask: bool,
+    /// The mask's dark parts show the decal instead of its light ones.
+    pub invert: bool,
+}
+
+impl Default for Decal {
+    fn default() -> Self {
+        Decal { center: [0.0; 3], normal: [0.0, 0.0, 1.0], up: [0.0, 1.0, 0.0], size: 0.5, aspect: 1.0, depth: 0.25, mask: false, invert: false }
+    }
+}
+
+impl Decal {
+    /// The decal's right and up axes in world space (unit length), after `rotation` degrees.
+    pub fn axes(&self, rotation: f32) -> (Vec3, Vec3) {
+        let n = Vec3::from(self.normal).normalize_or(Vec3::Z);
+        let up = Vec3::from(self.up);
+        let up = (up - n * up.dot(n)).try_normalize().unwrap_or_else(|| n.any_orthonormal_vector());
+        let right = up.cross(n);
+        let (s, c) = rotation.to_radians().sin_cos();
+        (right * c - up * s, up * c + right * s)
+    }
 }
 
 /// The order is the shader's projection index (`composite.wgsl`).
@@ -532,10 +574,12 @@ pub enum Projection {
     Spherical,
     /// Wrapped around the vertical axis like a can label.
     Cylindrical,
+    /// Projected once from a rectangle on the surface (`FillParams::decal`).
+    Decal,
 }
 
 impl Projection {
-    pub const ALL: [Projection; 7] = [
+    pub const ALL: [Projection; 8] = [
         Projection::Uv,
         Projection::Triplanar,
         Projection::PlanarX,
@@ -543,6 +587,7 @@ impl Projection {
         Projection::PlanarZ,
         Projection::Spherical,
         Projection::Cylindrical,
+        Projection::Decal,
     ];
     pub fn name(self) -> &'static str {
         match self {
@@ -553,6 +598,7 @@ impl Projection {
             Projection::PlanarZ => "Planar Z",
             Projection::Spherical => "Spherical",
             Projection::Cylindrical => "Cylindrical",
+            Projection::Decal => "Decal",
         }
     }
     /// Name in projects and MCP calls.
@@ -565,6 +611,7 @@ impl Projection {
             Projection::PlanarZ => "planar_z",
             Projection::Spherical => "spherical",
             Projection::Cylindrical => "cylindrical",
+            Projection::Decal => "decal",
         }
     }
     pub fn from_key(key: &str) -> Option<Projection> {
@@ -579,6 +626,7 @@ impl Projection {
             }
             Projection::Spherical => "Wrap around the mesh's center like a globe",
             Projection::Cylindrical => "Wrap around the vertical axis like a can label",
+            Projection::Decal => "Place the image once on the surface, cut out by its alpha. Hold D over the 3D view to move it",
         }
     }
 }
@@ -599,6 +647,7 @@ impl Default for FillParams {
             offset: [0.0; 2],
             tri_sharpness: 4.0,
             graph: None,
+            decal: Decal::default(),
         }
     }
 }
@@ -972,6 +1021,10 @@ struct LayerUniform {
     /// Normal image strength, normal channel flag, fill specular level,
     /// specular channel flag.
     ns: [f32; 4],
+    /// Decal: center and projection depth, right axis over width, down axis over height.
+    dc0: [f32; 4],
+    dc1: [f32; 4],
+    dc2: [f32; 4],
 }
 
 #[repr(C)]
@@ -2333,6 +2386,33 @@ impl Engine {
         Ok(FillImage { tex: Arc::new(self.upload_mips(gray, F::R8Unorm)), name, encoded, source })
     }
 
+    /// Uses a decal's image as its colors (`None`), or as a mask read from the
+    /// image's `source` part that the layer's material shows through; one undo step.
+    pub fn set_decal_mask(&mut self, idx: usize, mask: Option<ImageSource>, invert: bool, undo: &mut UndoStack) -> Result<(), String> {
+        let Some(layer) = self.layers.get(idx) else { return Ok(()) };
+        let image = match layer.images[0].as_ref().filter(|im| !im.encoded.is_empty()) {
+            Some(im) => Some(match mask {
+                Some(source) => self.decode_channel_image_from(OPACITY, im.name.clone(), im.encoded.clone(), source)?,
+                None => self.decode_fill_image(im.name.clone(), im.encoded.clone())?,
+            }),
+            None => None,
+        };
+        let label = format!("Decal image on {}", layer.name);
+        undo.begin_group(label);
+        if let Content::Fill(f) = &mut self.layers[idx].content {
+            f.decal.mask = mask.is_some();
+            f.decal.invert = invert;
+        }
+        match image {
+            // Records the mode with the image.
+            Some(image) => self.set_fill_image(idx, 0, Some(image), undo),
+            None => self.commit_props(undo),
+        }
+        undo.end_group();
+        self.mark_dirty();
+        Ok(())
+    }
+
     /// Reads a fill layer's opacity image again from another part of the file
     /// (alpha, brightness, one color channel); one undo step.
     pub fn set_image_source(&mut self, idx: usize, source: ImageSource, undo: &mut UndoStack) -> Result<(), String> {
@@ -2667,33 +2747,82 @@ impl Engine {
 
     /// A copy of one layer with new textures and id, not yet in the stack.
     fn copy_layer(&mut self, idx: usize) -> Layer {
-        let src = &self.layers[idx];
         let mut encoder = self.device.create_command_encoder(&Default::default());
+        let copy = self.layer_copy(&self.layers[idx], &mut encoder).expect("a layer of this set copies at its own resolution");
+        self.queue.submit([encoder.finish()]);
+        let id = self.new_id();
+        let mut layer = Layer { id, ..copy };
+        Self::attach_thumb(&self.rs, &mut layer);
+        layer
+    }
+
+    /// A copy of `src` (from this or another texture set) with textures of its
+    /// own at this set's resolution; same id, no thumbnail.
+    fn layer_copy(&self, src: &Layer, encoder: &mut wgpu::CommandEncoder) -> Result<Layer, String> {
         let copy = |encoder: &mut wgpu::CommandEncoder, t: &Tex| {
+            if t.width != self.res || t.height != self.res {
+                return self.resample(encoder, t, self.res);
+            }
             let n = Tex::new(&self.device, "layer", t.width, t.height, t.format, LAYER_USAGE);
             encoder.copy_texture_to_texture(t.copy_info(), n.copy_info(), t.extent());
-            n
+            Ok(n)
         };
         let content = match &src.content {
-            Content::Paint(ch) => Content::Paint(std::array::from_fn(|i| ch[i].as_ref().map(|t| copy(&mut encoder, t)))),
+            Content::Paint(ch) => {
+                let mut out: [Option<Tex>; CHANNELS] = Default::default();
+                for (o, t) in out.iter_mut().zip(ch) {
+                    *o = t.as_ref().map(|t| copy(encoder, t)).transpose()?;
+                }
+                Content::Paint(out)
+            }
             Content::Fill(f) => Content::Fill(*f),
             // A copy gets a live graph of its own when one is asked for.
             Content::Folder(f) => Content::Folder(Folder { graph: None, ..*f }),
         };
-        let mask = src.mask.as_ref().map(|m| Mask {
-            paint: m.paint.as_ref().map(|t| copy(&mut encoder, t)),
-            generator: m.generator,
-            graph: m.graph,
-            filters: m.filters.clone(),
-            layers: m.layers.clone(),
-        });
-        let (name, visible, opacity, blend, parent) = (src.name.clone(), src.visible, src.opacity, src.blend, src.parent);
-        let images = src.images.clone();
+        let mask = match &src.mask {
+            Some(m) => Some(Mask {
+                paint: m.paint.as_ref().map(|t| copy(encoder, t)).transpose()?,
+                generator: m.generator,
+                graph: m.graph,
+                filters: m.filters.clone(),
+                layers: m.layers.clone(),
+            }),
+            None => None,
+        };
+        Ok(Layer {
+            id: src.id,
+            name: src.name.clone(),
+            visible: src.visible,
+            opacity: src.opacity,
+            blend: src.blend,
+            content,
+            mask,
+            parent: src.parent,
+            images: src.images.clone(),
+            thumb: None,
+        })
+    }
+
+    /// Copies of layer `idx` and everything inside it, bottom first, with
+    /// textures of their own: a clipboard that outlives the layers and can be
+    /// pasted into any texture set (`paste_layers`).
+    pub fn copy_block(&mut self, idx: usize) -> Vec<Layer> {
+        let mut encoder = self.device.create_command_encoder(&Default::default());
+        let copies = self.block(idx).map(|i| self.layer_copy(&self.layers[i], &mut encoder).expect("same resolution")).collect();
         self.queue.submit([encoder.finish()]);
-        let id = self.new_id();
-        let mut layer = Layer { id, name, visible, opacity, blend, content, mask, parent, images, thumb: None };
-        Self::attach_thumb(&self.rs, &mut layer);
-        layer
+        copies
+    }
+
+    /// Pastes copied layers at `at` (into `parent`) as one undo step, scaled
+    /// to this set's resolution; the clipboard keeps its own copies. Returns
+    /// the new ids, the top layer last.
+    pub fn paste_layers(&mut self, at: usize, parent: Option<u64>, layers: &[Layer], undo: &mut UndoStack) -> Result<Vec<u64>, String> {
+        let top = layers.last().ok_or("nothing to paste")?;
+        let label = format!("Paste {}", top.name);
+        let mut encoder = self.device.create_command_encoder(&Default::default());
+        let copies = layers.iter().map(|l| self.layer_copy(l, &mut encoder)).collect::<Result<Vec<_>, _>>()?;
+        self.queue.submit([encoder.finish()]);
+        Ok(self.insert_layers(at, parent, copies, label, undo))
     }
 
     /// Moves a layer so it ends up where layer `to` is now (index-based, for
@@ -2792,6 +2921,19 @@ impl Engine {
         );
         undo.end_group();
         self.mark_dirty();
+    }
+
+    /// Replaces the layer's mask with an image laid over the UV layout
+    /// (white shows the layer); one undo step.
+    pub fn set_mask_image(&mut self, idx: usize, gray: &image::GrayImage, undo: &mut UndoStack) {
+        let Some(layer) = self.layers.get(idx) else { return };
+        let label = format!("Image mask on {}", layer.name);
+        let gray = image::imageops::resize(gray, self.res, self.res, image::imageops::FilterType::Triangle);
+        let texels: Vec<u8> = gray.pixels().flat_map(|p| [p[0], 0]).collect();
+        undo.begin_group(label);
+        self.add_mask(idx, false, None, undo);
+        self.set_mask_texels(idx, &texels);
+        undo.end_group();
     }
 
     /// Points a layer's mask at a smart mask, a mask graph or neither (a
@@ -3734,6 +3876,17 @@ impl Engine {
                 u.var1 = [f.seed, f.part_var, f.projection as u32 as f32, bits as f32];
                 u.img = [f.tiling, f.rotation, f.offset[0], f.offset[1]];
                 u.gx[2] = f.tri_sharpness;
+                let d = &f.decal;
+                let (right, up) = d.axes(f.rotation);
+                let (w, h) = ((d.size * d.aspect).max(1e-5), d.size.max(1e-5));
+                u.dc0 = [d.center[0], d.center[1], d.center[2], d.depth.max(1e-5)];
+                u.dc1 = (right / w).extend(0.0).to_array();
+                let mask = match (d.mask, d.invert) {
+                    (false, _) => 0.0,
+                    (true, false) => 1.0,
+                    (true, true) => 2.0,
+                };
+                u.dc2 = (-up / h).extend(mask).to_array();
                 (1.0, flags(m.enabled))
             }
             Content::Folder(_) => (2.0, [0.0; CHANNELS]),

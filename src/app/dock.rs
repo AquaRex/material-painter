@@ -73,6 +73,8 @@ fn panes(ws: Workspace) -> &'static [Pane] {
         ],
         Workspace::Designer => &[Pane::DesignView, Pane::Graph, Pane::NodeSettings],
         Workspace::ShaderMaker => &[Pane::ShaderList, Pane::ShaderCode, Pane::ShaderPreview],
+        // A fixed layout of its own (`bake_workspace`), not docked.
+        Workspace::Bake => &[],
     }
 }
 
@@ -86,6 +88,7 @@ fn share(tiles: &mut Tiles<Pane>, container: TileId, child: TileId, share: f32) 
 fn default_tree(ws: Workspace) -> Tree<Pane> {
     let mut t = Tiles::default();
     let root = match ws {
+        Workspace::Bake => unreachable!("the Bake workspace has a fixed layout, not a docked one"),
         Workspace::Paint => {
             let v3 = t.insert_pane(Pane::View3d);
             let v2 = t.insert_pane(Pane::View2d);

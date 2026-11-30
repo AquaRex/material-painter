@@ -352,7 +352,13 @@ fn paint_projections() {
     };
     let img = engine.decode_fill_image("grain.png".into(), Arc::new(png)).unwrap();
     for p in Projection::ALL {
-        let fill = FillParams { projection: p, ..FillParams::default() };
+        // The decal sits on the cube's front face, covering most of it.
+        let decal = crate::engine::Decal {
+            center: [0.0, 0.0, mesh.bounds_max.z],
+            size: (mesh.bounds_max.y - mesh.bounds_min.y) * 0.8,
+            ..Default::default()
+        };
+        let fill = FillParams { projection: p, decal, ..FillParams::default() };
         let idx = engine.add_fill_layer(0, None, p.name().into(), fill, &mut undo);
         engine.set_fill_image(idx, 0, Some(img.clone()), &mut undo);
         engine.composite();
@@ -611,7 +617,7 @@ fn graph_presets_render() {
 #[test]
 #[ignore]
 fn ui_screenshots() {
-    use crate::app::{PainterApp, Workspace};
+    use crate::app::{BrushProjection, GizmoMode, PainterApp, Workspace};
     // A hung frame would otherwise leave the test (and its GPU memory) running.
     std::thread::spawn(|| {
         std::thread::sleep(std::time::Duration::from_secs(600));
@@ -658,6 +664,19 @@ fn ui_screenshots() {
     harness.state_mut().test_shelf_materials();
     harness.run_steps(6);
     harness.render().expect("renders").save(dir.join("shelf_types.png")).unwrap();
+    // The brush outline where each projection lays the stamp.
+    for (name, projection) in [("brush_screen", BrushProjection::Screen), ("brush_surface", BrushProjection::Surface), ("brush_uv", BrushProjection::Uv)] {
+        harness.state_mut().test_brush(projection);
+        harness.event(egui::Event::PointerMoved(egui::pos2(300.0, 450.0)));
+        harness.run_steps(4);
+        harness.render().expect("renders").save(dir.join(format!("{name}.png"))).unwrap();
+    }
+    // A decal on the mesh with each of its gizmos.
+    for (name, mode) in [("decal_move", GizmoMode::Move), ("decal_rotate", GizmoMode::Rotate), ("decal_scale", GizmoMode::Scale)] {
+        harness.state_mut().test_place_decal(mode);
+        harness.run_steps(6);
+        harness.render().expect("renders").save(dir.join(format!("{name}.png"))).unwrap();
+    }
     // A graph open on the canvas, and the paint workspace showing its layer.
     harness.state_mut().set_workspace(Workspace::Designer);
     harness.state_mut().test_add_preset(1);
@@ -730,6 +749,10 @@ fn ui_screenshots() {
     harness.state_mut().test_show_custom();
     harness.run_steps(8);
     harness.render().expect("renders").save(dir.join("bake_custom.png")).unwrap();
+    // The Bake workspace: objects listed, one baked on its own (tinted).
+    harness.state_mut().test_bake_objects();
+    harness.run_steps(6);
+    harness.render().expect("renders").save(dir.join("bake_objects.png")).unwrap();
     // A mask reading a custom map: the map picker and the short inputs list.
     harness.state_mut().test_custom_mask();
     harness.run_steps(8);
@@ -3109,4 +3132,95 @@ fn clone_smear_and_stencil() {
         assert!(at(&px, 80, 64).iter().all(|&v| v < 20), "{name}: the clear half blocks it");
         assert!(at(&px, 16, 64).iter().all(|&v| v < 20), "{name}: nothing outside the image");
     }
+}
+
+/// Copying a folder with a paint layer in it and pasting it into another
+/// texture set of another resolution: same tree, textures scaled to the set.
+/// `cargo test --bin material_painter copy_paste_layers -- --ignored`
+#[test]
+#[ignore]
+fn copy_paste_layers() {
+    use crate::engine::Content;
+    use crate::undo::UndoStack;
+    let mesh = crate::mesh::Primitive::RoundedCube.build();
+    let rs = render_state();
+    let gpu_mesh = GpuMesh::new(&rs.device, &mesh);
+    let bounds = (mesh.bounds_min, mesh.bounds_max);
+    let mut a = Engine::new(&rs, &gpu_mesh, bounds, 256);
+    let mut b = Engine::new(&rs, &gpu_mesh, bounds, 512);
+    let mut undo = UndoStack::default();
+    let folder = a.add_folder(0, None, "Folder".into(), &mut undo);
+    let folder_id = a.layers[folder].id;
+    a.add_paint_layer(0, Some(folder_id), None, &mut undo);
+    let folder = a.index_of(folder_id).unwrap();
+    let clip = a.copy_block(folder);
+    assert_eq!(clip.len(), 2, "the folder and its paint layer");
+
+    let before = b.layers.len();
+    let ids = b.paste_layers(b.layers.len(), None, &clip, &mut undo).unwrap();
+    assert_eq!(b.layers.len(), before + 2);
+    let top = b.index_of(*ids.last().unwrap()).unwrap();
+    assert!(b.layers[top].is_folder());
+    let inner = b.index_of(ids[0]).unwrap();
+    assert_eq!(b.layers[inner].parent, Some(b.layers[top].id), "the paint layer stays in the pasted folder");
+    match &b.layers[inner].content {
+        Content::Paint(ch) => assert!(ch.iter().flatten().all(|t| t.width == 512), "scaled to the set"),
+        _ => panic!("paint layer expected"),
+    }
+    // Pasting again works: the clipboard keeps its own copies.
+    b.paste_layers(b.layers.len(), None, &clip, &mut undo).unwrap();
+    assert_eq!(b.layers.len(), before + 4);
+    // One undo step removes a paste.
+    b.undo(&mut undo);
+    assert_eq!(b.layers.len(), before + 2);
+}
+
+/// A decal whose image is a mask: the layer's color fills the image's white
+/// half (or, inverted, its black half); with the image's colors there's no red.
+/// `cargo test --bin material_painter decal_mask -- --ignored`
+#[test]
+#[ignore]
+fn decal_mask() {
+    use crate::engine::{Decal, FillParams, ImageSource, MatValues, Projection};
+    use crate::undo::UndoStack;
+    let mesh = crate::mesh::Primitive::RoundedCube.build();
+    let rs = render_state();
+    let gpu_mesh = GpuMesh::new(&rs.device, &mesh);
+    let mut engine = Engine::new(&rs, &gpu_mesh, (mesh.bounds_min, mesh.bounds_max), 512);
+    let mut undo = UndoStack::default();
+    let png = {
+        let img = image::RgbImage::from_fn(128, 128, |x, _| if x < 64 { image::Rgb([255, 255, 255]) } else { image::Rgb([0, 0, 0]) });
+        let mut out = std::io::Cursor::new(Vec::new());
+        img.write_to(&mut out, image::ImageFormat::Png).unwrap();
+        out.into_inner()
+    };
+    let decal = Decal { center: [0.0, 0.0, mesh.bounds_max.z], size: (mesh.bounds_max.y - mesh.bounds_min.y) * 0.8, ..Default::default() };
+    let fill = FillParams {
+        mat: MatValues { color: [0.9, 0.05, 0.05], ..Default::default() },
+        projection: Projection::Decal,
+        decal,
+        ..FillParams::default()
+    };
+    let idx = engine.add_fill_layer(0, None, "Logo".into(), fill, &mut undo);
+    let img = engine.decode_fill_image("half.png".into(), Arc::new(png)).unwrap();
+    engine.set_fill_image(idx, 0, Some(img), &mut undo);
+    let red = |engine: &mut Engine| {
+        engine.composite();
+        let bytes = read_texture(&rs.device, &rs.queue, engine.final_tex(0));
+        bytes.chunks(4).filter(|px| px[0] > 150 && px[1] < 90 && px[2] < 90).count()
+    };
+    let colors = red(&mut engine);
+    engine.set_decal_mask(idx, Some(ImageSource::Auto), false, &mut undo).unwrap();
+    let mask = red(&mut engine);
+    engine.set_decal_mask(idx, Some(ImageSource::Auto), true, &mut undo).unwrap();
+    let inverted = red(&mut engine);
+    println!("  red texels: colors {colors}, mask {mask}, inverted {inverted}");
+    assert!(colors < 50, "the image's own colors (white and black) show, not the fill's red");
+    assert!(mask > 1000 && inverted > 1000, "each half takes the fill color");
+    let (lo, hi) = (mask.min(inverted) as f32, mask.max(inverted) as f32);
+    assert!(lo / hi > 0.7, "the halves are about the same size");
+    // Back to colors: one undo step per change.
+    engine.undo(&mut undo);
+    engine.undo(&mut undo);
+    assert!(red(&mut engine) < 50);
 }

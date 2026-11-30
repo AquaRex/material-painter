@@ -296,6 +296,8 @@ pub enum OverlaySlot {
     Cage = 0,
     /// Polygon fill: the faces under the cursor.
     Selection = 1,
+    /// Bake workspace: objects baked on their own, and the one under the cursor.
+    Objects = 2,
 }
 
 /// Triangles and lines of one overlay slot.
@@ -309,7 +311,7 @@ struct OverlayBuffers {
 /// (viewport, MCP renders) shows the same.
 #[derive(Default)]
 pub struct Overlays {
-    slots: [OverlayBuffers; 2],
+    slots: [OverlayBuffers; 3],
 }
 
 impl Overlays {

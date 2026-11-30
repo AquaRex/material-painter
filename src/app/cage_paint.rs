@@ -75,7 +75,7 @@ pub(super) fn cage_brush_ui(ui: &mut egui::Ui, b: &mut CageBrush, painted: bool,
 impl PainterApp {
     /// Whether 3D view drags paint the cage.
     pub(super) fn cage_brush_active(&self) -> bool {
-        self.cage_brush.on && self.show_bake && self.bake_settings.builds_cage()
+        self.cage_brush.on && self.baking() && self.bake_settings.builds_cage()
     }
 
     /// Applies what the bake window asked for.
@@ -165,7 +165,7 @@ impl PainterApp {
     pub(crate) fn test_cage_setup(&mut self, high: std::path::PathBuf, front: f32, brush: bool) {
         self.bake_settings.high_poly = Some(high);
         self.bake_settings.front = front;
-        self.show_bake = true;
+        self.set_baking(true);
         self.cage_preview.show = true;
         self.cage_brush.on = brush;
     }

@@ -2,15 +2,17 @@
 
 ![Smart materials painted in Material Painter](assets/ui/welcome.jpg)
 
+<p align="center"><b>This is a detatched fork of Material Painter, a free and open source texture painter software. Original Author: https://github.com/alla2001/material-painter</b></p>
+
 <p align="center">
   <a href="https://ko-fi.com/allaeddinerakik"><img src="https://ko-fi.com/img/githubbutton_sm.svg" alt="Support Material Painter on Ko-fi" height="44"></a>
   &nbsp;
   <a href="https://github.com/alla2001/material-painter/releases/latest"><img src="https://img.shields.io/github/v/release/alla2001/material-painter?label=Download&style=for-the-badge&color=3d8eff" alt="Download" height="36"></a>
   &nbsp;
-  <a href="https://discord.gg/TqKD5xKp7Y"><img src="https://img.shields.io/badge/Discord-Join-5865F2?style=for-the-badge&logo=discord&logoColor=white" alt="Join the Discord" height="36"></a>
+  <a href="https://discord.gg/TqKD5xKp7Y"><img src="https://img.shields.io/badge/Discord-Join-5865F2?style=for-the-badge&logo=discord&logoColor=white" alt="Join their Discord" height="36"></a>
 </p>
 
-<p align="center"><b>Material Painter is free and open source. If it saves you time, <a href="https://ko-fi.com/allaeddinerakik">buy me a coffee on Ko-fi</a> to keep it going.</b></p>
+<p align="center"><b>Material Painter is free and open source. If it saves you time, <a href="https://ko-fi.com/allaeddinerakik">buy the original author a coffee on Ko-fi</a> to keep it going.</b></p>
 
 A fast, lightweight PBR texture painter for game and film assets: paint
 materials onto 3D models with layers, smart materials and masks, bake mesh

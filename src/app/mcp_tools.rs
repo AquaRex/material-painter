@@ -360,7 +360,7 @@ impl PainterApp {
                         match str_arg(args, "projection") {
                             Some(p) => {
                                 f.projection = crate::engine::Projection::from_key(p).ok_or(format!(
-                                    "projection must be uv, triplanar, planar_x, planar_y, planar_z, spherical or cylindrical, not '{p}'"
+                                    "projection must be uv, triplanar, planar_x, planar_y, planar_z, spherical, cylindrical or decal, not '{p}'"
                                 ))?
                             }
                             None => {}
@@ -730,7 +730,7 @@ impl PainterApp {
                 if let Some(m) = args.get("match_by_name").and_then(Value::as_bool) {
                     s.match_by_name = m;
                 }
-                self.show_bake = show;
+                self.set_baking(show);
                 self.cage_preview.show = show;
                 if show {
                     // Probe right away so the reply carries the result.
